@@ -1544,13 +1544,19 @@ impl App {
     ) -> bool {
         let editor = self.editor();
         let suppress = self.suppress_dirty();
-        // Kept to put back if the new text does not go in whole.
-        let previous = editor.text();
+        // Kept to put back if the new text does not go in whole. The undo history and the
+        // scroll position cannot be put back; the text, the selection and dirty can.
+        let previous = editor.text_and_selection();
         let result = editor.set_text(content);
         let restored = result.is_err()
             && match previous {
-                Ok(previous) => {
-                    editor.set_units(&previous).inspect_err(|e| log::error("load_document restore", e)).is_ok()
+                Ok((previous, start, len)) => {
+                    let back = editor.set_units(&previous).inspect_err(|e| log::error("load_document restore", e));
+                    if back.is_ok() {
+                        editor.set_selection(start, len);
+                        editor.scroll_caret();
+                    }
+                    back.is_ok()
                 }
                 Err(e) => {
                     log::error("load_document restore", &e);
@@ -1571,7 +1577,7 @@ impl App {
             }
             Err(e) => {
                 let outcome = if restored {
-                    "今の文書はそのまま残っています。"
+                    "今の文書の本文はそのまま残っていますが、元に戻す履歴は消えました。"
                 } else {
                     // What the editor holds now is in no file: untitled, so no save can
                     // put it over one without the picker, and unsaved, so closing asks.
@@ -2070,7 +2076,7 @@ impl App {
                 return; // Still dirty, so a discard gate reads this as "not safe".
             }
         }
-        let Some((text, replaced)) = self.text_to_save(&path) else { return };
+        let Some((text, replaced)) = self.text_to_save("Save", &path) else { return };
         if let Err(e) = document::save_atomic(&path, &text, &format) {
             // The dirty flag stays: a failed save can never pass for a successful one.
             self.report_error("Save", &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
@@ -2099,7 +2105,7 @@ impl App {
                 return;
             }
         };
-        let Some((text, replaced)) = self.text_to_save(&path) else { return };
+        let Some((text, replaced)) = self.text_to_save("SaveAs", &path) else { return };
         if let Err(e) = document::save_atomic(&path, &text, &format) {
             // The document was never written there, so it must not claim that path.
             self.report_error("SaveAs", &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
@@ -2115,12 +2121,12 @@ impl App {
     /// stand in for a lone surrogate), or `None` — reported, nothing written, the dirty
     /// flag kept — when the editor did not hand all of it over: an empty or cut-short text
     /// would be written over the file.
-    fn text_to_save(&self, path: &Path) -> Option<(String, bool)> {
+    fn text_to_save(&self, context: &str, path: &Path) -> Option<(String, bool)> {
         match self.editor().text() {
             Ok(units) => Some(document::text_from_editor(&units)),
             Err(e) => {
                 self.report_error(
-                    "Save",
+                    context,
                     &format!("保存できませんでした: {} (エディタから本文を取り出せませんでした。ファイルは変更していません。)", path.display()),
                     Some(&e),
                 );
