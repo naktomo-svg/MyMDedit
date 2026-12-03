@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
     SetBkColor, SetTextColor,
@@ -12,16 +12,15 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{HRESULT, PCWSTR, w};
 
 use crate::log;
 use crate::theme::{Palette, fill, set_control_theme};
-use crate::win::{message_font, pcwstr, scale, send, wide, window_text};
+use crate::win::{
+    DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, pcwstr, scale, send, wide, window_text,
+};
 
-const IDOK_: i32 = 1;
-const IDCANCEL_: i32 = 2;
 const IDC_LINE: i32 = 10;
-const EN_CHANGE_: u32 = 0x0300;
 
 /// The 1-based line `input` names, clamped to `1..=line_count`; `None` unless it is a
 /// whole number (ASCII or full-width digits, surrounding spaces allowed).
@@ -93,8 +92,6 @@ pub fn show(
     let s = |v: i32| scale(v, dpi);
     let font = Font(message_font(dpi, false));
     let (client_w, client_h) = (300, 118);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    let ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
 
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -106,18 +103,29 @@ pub fn show(
             hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
             ..Default::default()
         };
-        RegisterClassW(&wc); // A second registration fails harmlessly.
+        // Registered on first use; every later call fails with "already exists", which is
+        // fine. Any other failure is the real reason CreateWindowExW would then fail with.
+        if RegisterClassW(&wc) == 0 {
+            let e = windows::core::Error::from_thread();
+            if e.code() != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0) {
+                log::error("GotoDialog RegisterClassW", &e);
+                return Err(e);
+            }
+        }
 
         let mut outer = RECT { left: 0, top: 0, right: s(client_w), bottom: s(client_h) };
-        crate::log::if_err("AdjustWindowRectExForDpi", AdjustWindowRectExForDpi(&mut outer, style, false, ex, dpi));
+        crate::log::if_err(
+            "AdjustWindowRectExForDpi",
+            AdjustWindowRectExForDpi(&mut outer, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
+        );
         let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
         let (x, y) = crate::win::centered_over(owner, w, h);
 
         CreateWindowExW(
-            ex,
+            DIALOG_EX_STYLE,
             w!("MyMDeditGotoDialog"),
             w!("行へ移動"),
-            style,
+            DIALOG_STYLE,
             x,
             y,
             w,
@@ -128,7 +136,8 @@ pub fn show(
             None,
         )?
     };
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*state as *const DlgState as isize) };
+    // Cleared again before the state is freed, on every way out of this function.
+    let state = WindowData::attach(hwnd, state);
     crate::theme::set_title_bar_dark(hwnd, palette.dark);
 
     // The first control that could not be created: a dialog without its input field
@@ -172,8 +181,8 @@ pub fn show(
         268,
         24,
     );
-    let ok = make(w!("BUTTON"), "移動", tab | BS_DEFPUSHBUTTON as u32, 0, IDOK_, 84, 76, 96, 30);
-    let cancel = make(w!("BUTTON"), "キャンセル", tab | BS_PUSHBUTTON as u32, 0, IDCANCEL_, 188, 76, 96, 30);
+    let ok = make(w!("BUTTON"), "移動", tab | BS_DEFPUSHBUTTON as u32, 0, ID_OK, 84, 76, 96, 30);
+    let cancel = make(w!("BUTTON"), "キャンセル", tab | BS_PUSHBUTTON as u32, 0, ID_CANCEL, 188, 76, 96, 30);
     if let Some(e) = failed.take() {
         unsafe {
             log::if_err("GotoDialog DestroyWindow", DestroyWindow(hwnd));
@@ -241,21 +250,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             match id {
                 // IsDialogMessage sends IDOK for Enter even while the button is disabled.
-                IDOK_ => {
+                ID_OK => {
                     if let Some(line) = parsed() {
                         *state.result.borrow_mut() = Some(line);
                         state.done.set(true);
                     }
                 }
-                IDCANCEL_ => state.done.set(true),
-                IDC_LINE if code == EN_CHANGE_ => unsafe {
-                    let _ = EnableWindow(item(hwnd, IDOK_), parsed().is_some());
+                ID_CANCEL => state.done.set(true),
+                IDC_LINE if code == EN_CHANGE => unsafe {
+                    let _ = EnableWindow(item(hwnd, ID_OK), parsed().is_some());
                 },
                 _ => {}
             }
             LRESULT(0)
         }
-        DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | IDOK_ as isize),
+        DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | ID_OK as isize),
         WM_CLOSE => {
             state.done.set(true);
             LRESULT(0)

@@ -12,14 +12,73 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextLengthW, GetWindowTextW, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW,
-    SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
+    GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+
+/// The window style of the app's hand-built modal dialogs (設定, 行へ移動). Both the
+/// window's creation and the sizing of its frame (`AdjustWindowRectExForDpi`) read these,
+/// so the client area cannot come out a different size from what was laid out.
+pub const DIALOG_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0);
+/// The extended style that goes with [`DIALOG_STYLE`].
+pub const DIALOG_EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_CONTROLPARENT.0);
+/// `IDOK` / `IDCANCEL` as the control ids (and `WM_COMMAND` ids) a dialog's buttons
+/// carry: the crate types them as `MESSAGEBOX_RESULT`, which a `match` cannot take.
+pub const ID_OK: i32 = IDOK.0;
+pub const ID_CANCEL: i32 = IDCANCEL.0;
+
+/// A hand-built dialog's state, reachable from its window procedure through
+/// `GWLP_USERDATA` for exactly as long as this value lives. Dropping it clears the
+/// pointer before freeing the state, whether or not the window was destroyed: a window
+/// that outlived a failed `DestroyWindow` then falls through to `DefWindowProc` instead
+/// of reading freed memory. The pointer is only cleared while it is still ours, so a
+/// handle reused by another window after a real destroy is left alone.
+///
+/// The state is held as the pointer `Box::into_non_null` gave, not as a `Box`: moving or
+/// reborrowing a `Box` asserts unique access, which would invalidate the copy of the
+/// pointer the window procedure reads. Everything, here and there, only ever reads it
+/// shared (`&T`).
+pub struct WindowData<T> {
+    hwnd: HWND,
+    data: std::ptr::NonNull<T>,
+}
+
+impl<T> WindowData<T> {
+    pub fn attach(hwnd: HWND, data: Box<T>) -> Self {
+        // Non-null, aligned and live until Drop turns it back into the Box.
+        let data = Box::into_non_null(data);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data.as_ptr() as isize) };
+        Self { hwnd, data }
+    }
+}
+
+impl<T> std::ops::Deref for WindowData<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // Live until Drop, and only ever shared.
+        unsafe { self.data.as_ref() }
+    }
+}
+
+impl<T> Drop for WindowData<T> {
+    fn drop(&mut self) {
+        let ours = self.data.as_ptr() as isize;
+        unsafe {
+            if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == ours {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            }
+            // Freed only now, with no window pointing at it.
+            drop(Box::from_raw(self.data.as_ptr()));
+        }
+    }
+}
 
 /// The app's own window messages, all posted to the main window. Numbered by one enum so
 /// that two cannot share a value: the compiler rejects duplicate discriminants, where two
@@ -481,6 +540,45 @@ mod tests {
 
         let text = super::wide("ImmersiveColorSet");
         assert_eq!(unsafe { lparam_string(LPARAM(text.as_ptr() as isize)) }, "ImmersiveColorSet");
+    }
+
+    #[test]
+    fn window_data_clears_the_pointer_even_when_the_window_lives_on() {
+        use super::WindowData;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE, WINDOW_EX_STYLE,
+            WINDOW_STYLE,
+        };
+        // A message-only window of a system class: alive after the guard goes, as one whose
+        // DestroyWindow failed would be.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let data = WindowData::attach(hwnd, Box::new(7u32));
+        assert_eq!(*data, 7);
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, &*data as *const u32 as isize);
+        drop(data);
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 0);
+        // A value someone else put there since is not ours to clear.
+        let data = WindowData::attach(hwnd, Box::new(8u32));
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 42) };
+        drop(data);
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 42);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
     #[test]
