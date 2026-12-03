@@ -185,10 +185,10 @@ mod tests {
     #[test]
     fn app_messages_are_only_numbered_in_win_rs() {
         let bases = [["WM_", "APP"].concat(), ["WM_", "USER"].concat()];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|e| e != "rs") || path.ends_with("win.rs") {
+        let mut files = Vec::new();
+        files_under(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        for path in files {
+            if path.extension().is_none_or(|e| e != "rs") || path.ends_with("src/win.rs") {
                 continue;
             }
             let code = std::fs::read_to_string(&path).unwrap();
@@ -230,8 +230,9 @@ mod tests {
             ["let _ = ", "CreateMenu"].concat(),
             [" else { return }", ""].concat(),
         ];
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
+        let mut files = Vec::new();
+        files_under(&dir, &mut files);
+        for path in files {
             if path.extension().is_none_or(|e| e != "rs") {
                 continue;
             }
@@ -244,7 +245,7 @@ mod tests {
                     path.display(),
                     n + 1
                 );
-                if !path.ends_with("win.rs") {
+                if !path.ends_with("src/win.rs") {
                     assert!(
                         !line.contains(&["MessageBox", "W("].concat()),
                         "{}:{}: use win::message_box, which records a box that could not be shown",
@@ -306,13 +307,12 @@ mod tests {
         let mut files =
             vec![root.join("build.rs"), root.join("AGENTS.md"), root.join("CLAUDE.md"), root.join("README.md")];
         for dir in ["src", "docs", "fuzz/src", "fuzz/fuzz_targets"] {
-            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
-                let path = entry.unwrap().path();
-                if path.extension().is_some_and(|e| e == "rs" || e == "md") {
-                    files.push(path);
-                }
-            }
+            files_under(&root.join(dir), &mut files);
         }
+        // The tech-debt analyzer's reports and cache: gitignored, local to one checkout,
+        // not part of the repo.
+        let analyzer_output = root.join("docs").join("tech-debt");
+        files.retain(|p| !p.starts_with(&analyzer_output));
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
             for (n, line) in text.split('\n').enumerate() {
@@ -321,6 +321,35 @@ mod tests {
                 assert!(bad.is_none(), "{}:{}: control character {:?}", path.display(), n + 1, bad.unwrap());
             }
         }
+    }
+
+    /// Every `.rs` and `.md` file under `dir`, subdirectories included: a document filed
+    /// one level down is as likely to pick up a stray CR as one at the top.
+    fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files_under(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "md") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn files_under_walks_subdirectories() {
+        let dir = std::env::temp_dir().join(format!("mymdedit-files-under-{}", std::process::id()));
+        let deep = dir.join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        for name in [dir.join("top.md"), deep.join("deep.rs"), deep.join("skipped.txt")] {
+            std::fs::write(name, "x").unwrap();
+        }
+        let mut files = Vec::new();
+        files_under(&dir, &mut files);
+        files.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, [deep.join("deep.rs"), dir.join("top.md")]);
     }
 
     #[test]
