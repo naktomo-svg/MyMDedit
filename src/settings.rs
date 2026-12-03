@@ -100,7 +100,7 @@ pub fn is_hex_color(s: &str) -> bool {
     (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Characters a font setting may not hold: they end a CSS string, declaration or rule
+/// Characters a font name may not hold: they end a CSS string, declaration or rule
 /// (`"'\;{}`) or an HTML element (`<>`). A font name needs none of them. Control
 /// characters are refused too (a CSS string ends at a line break).
 const FONT_FAMILY_FORBIDDEN: [char; 8] = ['"', '\'', '\\', ';', '{', '}', '<', '>'];
@@ -108,15 +108,30 @@ const FONT_FAMILY_FORBIDDEN: [char; 8] = ['"', '\'', '\\', ';', '{', '}', '<', '
 /// Whether `s` can be a font setting: a comma-separated list with at least one name, each
 /// name at most `limits::MAX_FONT_FACE_LEN` and the whole at most
 /// `limits::MAX_FONT_FAMILY_LEN` UTF-16 units, and none of the characters that could
-/// break out of the CSS it goes into. Checked when loading (the file is writable from
-/// outside the app) and when the settings dialog saves; render.rs still escapes what it
-/// interpolates, so this is a second layer, as for the background color.
+/// break out of the CSS it goes into. A name may be wrapped whole in one pair of matching
+/// quotes, CSS style (`"Cascadia Mono"`, `'Yu Gothic UI'`), as earlier settings may hold
+/// and `dialogs::resolve_font` reads; what is inside is then the name that is checked and
+/// counted. Checked when loading (the file is writable from outside the app) and when the
+/// settings dialog saves; render.rs still escapes what it interpolates, so this is a
+/// second layer, as for the background color.
 pub fn is_valid_font_family(s: &str) -> bool {
     let names: Vec<&str> = s.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
     !names.is_empty()
         && s.encode_utf16().count() <= limits::MAX_FONT_FAMILY_LEN
-        && !s.contains(|c: char| c.is_control() || FONT_FAMILY_FORBIDDEN.contains(&c))
-        && names.iter().all(|n| n.encode_utf16().count() <= limits::MAX_FONT_FACE_LEN)
+        && !s.contains(char::is_control)
+        && names.iter().all(|n| is_valid_font_name(unquoted(n)))
+}
+
+/// `name` without one pair of matching quotes around the whole of it, if it has them.
+fn unquoted(name: &str) -> &str {
+    ['"', '\''].into_iter().find_map(|q| name.strip_prefix(q).and_then(|n| n.strip_suffix(q))).unwrap_or(name)
+}
+
+/// One font name, its quotes already taken off.
+fn is_valid_font_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.encode_utf16().count() <= limits::MAX_FONT_FACE_LEN
+        && !name.contains(|c: char| c.is_control() || FONT_FAMILY_FORBIDDEN.contains(&c))
 }
 
 impl AppSettings {
@@ -941,6 +956,17 @@ mod tests {
         // A face name as long as GDI and RichEdit take (31 UTF-16 units), but no longer.
         assert!(is_valid_font_family(&"a".repeat(limits::MAX_FONT_FACE_LEN)));
         assert!(!is_valid_font_family(&"a".repeat(limits::MAX_FONT_FACE_LEN + 1)));
+        // CSS-style quotes around a whole name, as earlier settings may hold and
+        // `dialogs::resolve_font` reads, are fine; the limit counts what is inside them.
+        assert!(is_valid_font_family("\"Cascadia Mono\", Consolas"));
+        assert!(is_valid_font_family("'Yu Gothic UI', sans-serif"));
+        assert!(is_valid_font_family(" ' Meiryo ' , \"a\""));
+        assert!(is_valid_font_family(&format!("'{}'", "a".repeat(limits::MAX_FONT_FACE_LEN))));
+        assert!(!is_valid_font_family(&format!("'{}'", "a".repeat(limits::MAX_FONT_FACE_LEN + 1))));
+        // Anything else holding a quote is not: unpaired, mismatched, or left inside.
+        for bad in ["A'B", "'A'B'", "\"A'", "'A\"", "'A", "A\"", "\"\"A\"\"", "''", "'a', \"b'c\""] {
+            assert!(!is_valid_font_family(bad), "{bad:?}");
+        }
         // Counted in UTF-16 units: 15 surrogate pairs plus one unit is 31; one more pair is 33.
         assert!(is_valid_font_family(&format!("{}a", "𝔄".repeat(15))));
         assert!(!is_valid_font_family(&"𝔄".repeat(16)));
@@ -978,6 +1004,10 @@ mod tests {
             }
             other => panic!("expected Partial, got {other:?}"),
         }
+        // Quoted names written by hand (or by an earlier version) load as they are.
+        let quoted = r#"{"editor_font_family": "\"Cascadia Mono\", Consolas", "preview_font_family": "'Yu Gothic UI', sans-serif"}"#;
+        assert!(matches!(parse_settings(quoted), Parsed::Clean(s)
+            if s.editor_font_family == "\"Cascadia Mono\", Consolas" && s.preview_font_family == "'Yu Gothic UI', sans-serif"));
         let long = format!(r#"{{"editor_font_family": "{}"}}"#, "a".repeat(limits::MAX_FONT_FACE_LEN + 1));
         assert!(matches!(parse_settings(&long), Parsed::Partial(s, p)
                 if p.corrected == ["editor_font_family"] && s.editor_font_family == AppSettings::default().editor_font_family));

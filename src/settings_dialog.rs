@@ -246,8 +246,8 @@ struct RawFields {
     table_striping: bool,
 }
 
-const SIZE_MESSAGE: &str = "サイズを数値として読めませんでした。8〜48 の数値を入力してください(全角の数字も使えます)。";
-const FONT_MESSAGE: &str = "このフォント名は使えません。31 文字以内の名前をカンマで区切って入力してください(記号 \" ' \\ ; { } < > は使えません)。";
+const SIZE_MESSAGE: &str = "サイズを数値として読めませんでした。数値を入力してください(全角の数字も使えます。8 より小さい値は 8 に、48 より大きい値は 48 にします)。";
+const FONT_MESSAGE: &str = "このフォント名は使えません。名前はカンマで区切り、1つの名前は31文字(絵文字などは2文字と数える)以内にしてください。名前全体を \" か ' で囲むことはできますが、それ以外に記号 \" ' \\ ; { } < > は使えません。";
 
 impl RawFields {
     /// The edits, or the first field (in tab order) that cannot be used.
@@ -861,6 +861,8 @@ mod tests {
     #[test]
     fn font_names_go_through_the_settings_check() {
         assert_eq!(parse_font("  Meiryo UI "), Ok(Some("Meiryo UI".to_string())));
+        assert_eq!(parse_font("'Yu Gothic UI', serif"), Ok(Some("'Yu Gothic UI', serif".to_string())));
+        assert_eq!(parse_font("A'B"), Err(InvalidField));
         assert_eq!(parse_font(" "), Ok(None));
         assert_eq!(parse_font("a; } body {"), Err(InvalidField));
         assert_eq!(parse_font(&"a".repeat(limits::MAX_FONT_FACE_LEN + 1)), Err(InvalidField));
