@@ -610,13 +610,16 @@ mod doc_state {
     }
 }
 
-use doc_state::{DiskAction, DocState};
+use doc_state::DocState;
 
 mod find;
 use find::FindState;
 
 mod recent;
 use recent::RecentState;
+
+mod disk_check;
+use disk_check::DiskCheckState;
 
 /// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
 /// leave it set — a stuck `busy` refuses every later modal command and every close.
@@ -709,8 +712,6 @@ pub struct App {
     /// The character (`\r` or `\t`) whose key was consumed on key-down, to drop the
     /// WM_CHAR that follows; 0 for none.
     swallow_char: Cell<u16>,
-    /// A disk check is queued (see `WM_ACTIVATE`).
-    disk_check_pending: Cell<bool>,
     /// Re-entrancy guard for commands that show a modal dialog.
     busy: Cell<bool>,
     hovered: Cell<HWND>,
@@ -724,17 +725,8 @@ pub struct App {
     find: FindState,
     /// The recent-folder probe (`recent`).
     recent: RecentState,
-    /// The external-change check's results: (file, stamp it was compared with, verdict).
-    /// Delivered the same way as the folder probe's.
-    disk_tx: std::sync::mpsc::Sender<(PathBuf, FileStamp, DiskChange)>,
-    disk_rx: std::sync::mpsc::Receiver<(PathBuf, FileStamp, DiskChange)>,
-    /// A check is running on a worker thread.
-    disk_check_running: Cell<bool>,
-    /// A check finished while a modal of ours was up, and its result was dropped: check
-    /// again once that modal is gone. Not every modal deactivates the main window (a
-    /// popup menu, a message box owned by the find dialog), so the activation that
-    /// follows cannot be relied on to do it.
-    disk_recheck: Cell<bool>,
+    /// The external-change check (`disk_check`).
+    disk_check: DiskCheckState,
     /// The file of the last drop, waiting for `WM_APP_OPEN_DROPPED`. Only a slot, not a
     /// queue: a second drop before it is opened replaces the first.
     dropped: RefCell<Option<PathBuf>>,
@@ -765,7 +757,6 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
     let dark = is_dark(settings.current().theme);
     theme::set_app_dark_mode(dark);
 
-    let (disk_tx, disk_rx) = std::sync::mpsc::channel();
     let app = Rc::new(App {
         ui: Cell::new(Ui::default()),
         palette: Cell::new(Palette::new(dark)),
@@ -788,7 +779,6 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         suppress_dirty: Cell::new(false),
         close_confirmed: Cell::new(false),
         swallow_char: Cell::new(0),
-        disk_check_pending: Cell::new(false),
         busy: Cell::new(false),
         hovered: Cell::new(HWND::default()),
         wheel_accum: Cell::new(0),
@@ -796,10 +786,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         scroll_timer_on: Cell::new(false),
         find: FindState::default(),
         recent: RecentState::default(),
-        disk_tx,
-        disk_rx,
-        disk_check_running: Cell::new(false),
-        disk_recheck: Cell::new(false),
+        disk_check: DiskCheckState::default(),
         dropped: RefCell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
@@ -1821,7 +1808,7 @@ impl App {
             None => {
                 // Nothing of its own was shown: coming back here would only loop.
                 modal.release_without_delivering();
-                if self.disk_recheck.take() {
+                if self.disk_check.take_recheck() {
                     self.check_external_change();
                 }
             }
@@ -2042,74 +2029,7 @@ impl App {
         self.mark_clean();
     }
 
-    /// The window was activated: has another program changed or removed the open file?
-    /// Runs from a posted message, never inside WM_ACTIVATE. Looking is left to a worker
-    /// thread, like the recent-folder probe: a file on a network drive that has dropped
-    /// blocks the stat for the SMB timeout, and this runs on every activation.
-    fn check_external_change(&self) {
-        if self.disk_check_running.get() {
-            // One at a time. A doorbell may have been lost; pick up a result already there.
-            self.on_disk_checked();
-            return;
-        }
-        let (path, recorded) = {
-            let st = self.state.borrow();
-            (st.doc.path().map(Path::to_path_buf), st.doc.disk_stamp())
-        };
-        let (Some(path), Some(recorded)) = (path, recorded) else { return };
-        self.disk_check_running.set(true);
-        let hwnd = self.hwnd().0 as isize;
-        let tx = self.disk_tx.clone();
-        let spawned = spawn_worker("DiskCheck", move || {
-            let change = document::check_disk(&path, recorded);
-            if tx.send((path, recorded, change)).is_err() {
-                return; // The app is gone.
-            }
-            unsafe {
-                if let Err(e) = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_DISK_CHECKED, WPARAM(0), LPARAM(0)) {
-                    // The result waits in the channel; the next activation collects it.
-                    log::error("check_external_change PostMessage", &e);
-                }
-            }
-        });
-        if spawned.is_err() {
-            // Already logged; the next activation tries again.
-            self.disk_check_running.set(false);
-        }
-    }
-
-    /// The worker's verdict on the open file, acted on only if it still concerns the
-    /// document as it is now (another file may have been opened, or this one saved,
-    /// while it looked).
-    fn on_disk_checked(&self) {
-        let Some((checked_path, checked_stamp, change)) = self.disk_rx.try_iter().last() else { return };
-        self.disk_check_running.set(false);
-        // Our own modal is up: the result may be stale by the time it closes, so check
-        // again then (`deliver_deferred`, as that modal's scope ends).
-        let Some(_modal) = self.modal() else {
-            self.disk_recheck.set(true);
-            return;
-        };
-        let action = self.state.borrow_mut().doc.on_disk_checked(&checked_path, checked_stamp, change);
-        match action {
-            DiskAction::Nothing => {}
-            DiskAction::ReportMissing(path) => self.report_error(
-                "check_external_change",
-                &format!("開いているファイルが見つかりません（別のアプリで削除または移動されました）: {}  保存すると作り直します。", path.display()),
-                None,
-            ),
-            DiskAction::AskReload { path, name, dirty } => {
-                // An undisplayable prompt keeps the editor's text: nothing is lost.
-                let reload = dialogs::confirm_reload(self.hwnd(), &name, dirty).unwrap_or_else(|e| {
-                    log::error("confirm_reload", &e);
-                    false
-                });
-                if reload {
-                    self.read_and_apply(&path, "Reload", "ファイルを読み込み直せませんでした");
-                }
-            }
-        }
-    }
+    // ---- external changes: `disk_check` ---------------------------------------------
 
     fn exit(&self, modal: &ModalScope) {
         if !self.confirm_discard(modal, false) {
@@ -2574,15 +2494,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_ACTIVATE => {
             // Coming back from another program is when its changes to the file show up.
-            // Posted, not handled here: the check may show a dialog, and activation is
-            // the middle of a focus change.
-            if loword(wparam.0) as u32 != WA_INACTIVE && !app.disk_check_pending.replace(true) {
-                unsafe {
-                    if let Err(e) = PostMessageW(Some(hwnd), WM_APP_CHECK_DISK, WPARAM(0), LPARAM(0)) {
-                        log::error("WM_ACTIVATE PostMessage", &e);
-                        app.disk_check_pending.set(false);
-                    }
-                }
+            if loword(wparam.0) as u32 != WA_INACTIVE {
+                app.queue_disk_check();
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -2591,8 +2504,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_APP_CHECK_DISK => {
-            app.disk_check_pending.set(false);
-            app.check_external_change();
+            app.on_check_disk();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SCROLL_SYNC => {
@@ -2833,7 +2745,13 @@ mod tests {
     /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
     /// count across all of them, so moving code into a child module cannot hide it.
     fn all_sources() -> String {
-        [include_str!("app.rs"), include_str!("app/find.rs"), include_str!("app/recent.rs")].concat()
+        [
+            include_str!("app.rs"),
+            include_str!("app/find.rs"),
+            include_str!("app/recent.rs"),
+            include_str!("app/disk_check.rs"),
+        ]
+        .concat()
     }
 
     /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
