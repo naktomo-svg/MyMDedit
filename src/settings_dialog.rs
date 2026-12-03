@@ -66,8 +66,9 @@ impl DialogEdits {
     pub fn apply(self, current: &AppSettings) -> AppSettings {
         AppSettings {
             theme: self.theme,
-            // A field left empty, or one that no longer holds a number, falls back to that
-            // setting's own previous value; out-of-range values are clamped.
+            // A field left empty falls back to that setting's own previous value (text that
+            // cannot be used never gets here: `RawFields::read` refuses it); out-of-range
+            // sizes are clamped.
             editor_font_family: self.editor_font.unwrap_or_else(|| current.editor_font_family.clone()),
             editor_font_size: self.editor_size.map_or(current.editor_font_size, limits::clamp_font_size),
             preview_font_family: self.preview_font.unwrap_or_else(|| current.preview_font_family.clone()),
@@ -118,8 +119,86 @@ fn checked(dlg: HWND, id: i32) -> bool {
     send(item(dlg, id), BM_GETCHECK, 0, 0) == 1
 }
 
-fn parse_size(text: &str) -> Option<f64> {
-    text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+/// A field whose text cannot be used: 保存 is refused and the field focused, rather than
+/// quietly keeping the previous value as if the user had typed nothing.
+#[derive(Debug, PartialEq)]
+struct InvalidField;
+
+/// A size field: `Ok(None)` when empty (the previous value is kept), the number otherwise.
+/// Full-width digits, period and minus count as their ASCII forms, as an IME left on
+/// types them; out-of-range numbers are clamped later, by `apply`.
+fn parse_size(text: &str) -> Result<Option<f64>, InvalidField> {
+    let text: String = text
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            '．' => '.',
+            '－' | '−' => '-',
+            c => c,
+        })
+        .collect();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    // `parse` alone would take "inf" and "NaN".
+    if !text.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') {
+        return Err(InvalidField);
+    }
+    text.parse::<f64>().ok().filter(|v| v.is_finite()).map(Some).ok_or(InvalidField)
+}
+
+/// A font field: `Ok(None)` when empty (the previous value is kept), otherwise the name if
+/// it passes the same check as a loaded one (`settings::is_valid_font_family`).
+fn parse_font(text: &str) -> Result<Option<String>, InvalidField> {
+    let text = text.trim();
+    if text.is_empty() {
+        Ok(None)
+    } else if crate::settings::is_valid_font_family(text) {
+        Ok(Some(text.to_string()))
+    } else {
+        Err(InvalidField)
+    }
+}
+
+/// Which control holds unusable text, and what the user is told about it.
+#[derive(Debug)]
+struct FieldError {
+    id: i32,
+    message: &'static str,
+}
+
+/// The dialog's fields as read from its controls, before they are checked.
+struct RawFields {
+    theme: Theme,
+    editor_font: String,
+    editor_size: String,
+    preview_font: String,
+    preview_size: String,
+    background: Option<String>,
+    table_header: bool,
+    table_striping: bool,
+}
+
+const SIZE_MESSAGE: &str = "サイズを数値として読めませんでした。8〜48 の数値を入力してください(全角の数字も使えます)。";
+const FONT_MESSAGE: &str = "このフォント名は使えません。31 文字以内の名前をカンマで区切って入力してください(記号 \" ' \\ ; { } < > は使えません)。";
+
+impl RawFields {
+    /// The edits, or the first field (in tab order) that cannot be used.
+    fn read(self) -> Result<DialogEdits, FieldError> {
+        let font = |text: &str, id| parse_font(text).map_err(|_| FieldError { id, message: FONT_MESSAGE });
+        let size = |text: &str, id| parse_size(text).map_err(|_| FieldError { id, message: SIZE_MESSAGE });
+        Ok(DialogEdits {
+            theme: self.theme,
+            editor_font: font(&self.editor_font, IDC_EDITOR_FONT)?,
+            editor_size: size(&self.editor_size, IDC_EDITOR_SIZE)?,
+            preview_font: font(&self.preview_font, IDC_PREVIEW_FONT)?,
+            preview_size: size(&self.preview_size, IDC_PREVIEW_SIZE)?,
+            background: self.background,
+            table_header: self.table_header,
+            table_striping: self.table_striping,
+        })
+    }
 }
 
 fn format_size(v: f64) -> String {
@@ -486,19 +565,36 @@ pub fn show(
     Ok(state.result.borrow_mut().take())
 }
 
-fn collect(dlg: HWND, state: &DlgState) -> DialogEdits {
+fn collect(dlg: HWND, state: &DlgState) -> Result<DialogEdits, FieldError> {
     let index = usize::try_from(send(item(dlg, IDC_THEME), CB_GETCURSEL, 0, 0)).ok();
     let theme = index.and_then(|i| THEMES.get(i)).map_or(Theme::System, |(t, _)| *t);
-    let font = |id| Some(window_text(item(dlg, id)).trim().to_string()).filter(|f| !f.is_empty());
-    DialogEdits {
+    let text = |id| window_text(item(dlg, id));
+    RawFields {
         theme,
-        editor_font: font(IDC_EDITOR_FONT),
-        editor_size: parse_size(&window_text(item(dlg, IDC_EDITOR_SIZE))),
-        preview_font: font(IDC_PREVIEW_FONT),
-        preview_size: parse_size(&window_text(item(dlg, IDC_PREVIEW_SIZE))),
+        editor_font: text(IDC_EDITOR_FONT),
+        editor_size: text(IDC_EDITOR_SIZE),
+        preview_font: text(IDC_PREVIEW_FONT),
+        preview_size: text(IDC_PREVIEW_SIZE),
         background: checked(dlg, IDC_BG_CHECK).then(|| format_hex_color(state.bg_color.get())),
         table_header: checked(dlg, IDC_TABLE_HEADER),
         table_striping: checked(dlg, IDC_TABLE_STRIPE),
+    }
+    .read()
+}
+
+/// Tells the user why 保存 did nothing, then puts them in the field with its text
+/// selected. Called with no borrow of the state held: the message box is modal.
+fn refuse(dlg: HWND, error: &FieldError) {
+    crate::win::message_box(Some(dlg), error.message, MB_OK | MB_ICONWARNING);
+    let field = item(dlg, error.id);
+    unsafe {
+        let _ = SetFocus(Some(field));
+    }
+    if matches!(error.id, IDC_EDITOR_FONT | IDC_PREVIEW_FONT) {
+        // A combo box's edit part: (start, end) packed in lparam; -1 is "to the end".
+        send(field, CB_SETEDITSEL, 0, 0xFFFF_0000);
+    } else {
+        send(field, windows::Win32::UI::Controls::EM_SETSEL, 0, -1);
     }
 }
 
@@ -513,10 +609,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             match id {
-                ID_OK => {
-                    *state.result.borrow_mut() = Some(collect(hwnd, state));
-                    state.done.set(true);
-                }
+                ID_OK => match collect(hwnd, state) {
+                    Ok(edits) => {
+                        *state.result.borrow_mut() = Some(edits);
+                        state.done.set(true);
+                    }
+                    // The dialog stays open on the field to fix.
+                    Err(e) => refuse(hwnd, &e),
+                },
                 ID_CANCEL => state.done.set(true),
                 IDC_BG_CHECK => unsafe {
                     let _ = EnableWindow(item(hwnd, IDC_BG_BUTTON), checked(hwnd, IDC_BG_CHECK));
@@ -628,6 +728,53 @@ mod tests {
         assert_eq!(s.recent_folders, vec!["C:\\x"]);
         assert_eq!(s.theme, Theme::Dark);
         assert_eq!(s.editor_font_family, "Consolas");
+    }
+
+    #[test]
+    fn sizes_typed_in_full_width_are_read() {
+        assert_eq!(parse_size("１４"), Ok(Some(14.0)));
+        assert_eq!(parse_size("１２．５"), Ok(Some(12.5)));
+        assert_eq!(parse_size(" 12.5 "), Ok(Some(12.5)));
+        // Negative sizes are read (and clamped to the minimum by `apply`), whichever minus.
+        assert_eq!(parse_size("－３"), Ok(Some(-3.0)));
+        assert_eq!(parse_size("−３"), Ok(Some(-3.0)));
+        assert_eq!(parse_size("　"), Ok(None), "an ideographic space is still empty");
+        assert_eq!(parse_size(""), Ok(None));
+    }
+
+    #[test]
+    fn a_size_that_is_not_a_number_is_refused_not_dropped() {
+        for bad in ["abc", "inf", "NaN", "1e999", "１４px", "1,5"] {
+            assert_eq!(parse_size(bad), Err(InvalidField), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn font_names_go_through_the_settings_check() {
+        assert_eq!(parse_font("  Meiryo UI "), Ok(Some("Meiryo UI".to_string())));
+        assert_eq!(parse_font(" "), Ok(None));
+        assert_eq!(parse_font("a; } body {"), Err(InvalidField));
+        assert_eq!(parse_font(&"a".repeat(limits::MAX_FONT_FACE_LEN + 1)), Err(InvalidField));
+    }
+
+    #[test]
+    fn the_first_bad_field_is_named() {
+        let raw = |editor_size: &str, preview_font: &str| RawFields {
+            theme: Theme::Dark,
+            editor_font: "Consolas".into(),
+            editor_size: editor_size.into(),
+            preview_font: preview_font.into(),
+            preview_size: "16".into(),
+            background: None,
+            table_header: false,
+            table_striping: true,
+        };
+        let edits = raw("１８", "Meiryo").read().unwrap();
+        assert_eq!(edits.editor_size, Some(18.0));
+        assert_eq!(edits.preview_font.as_deref(), Some("Meiryo"));
+        assert!(edits.table_striping);
+        assert_eq!(raw("abc", "a{").read().err().map(|e| e.id), Some(IDC_EDITOR_SIZE));
+        assert_eq!(raw("12", "a{").read().err().map(|e| e.id), Some(IDC_PREVIEW_FONT));
     }
 
     #[test]
