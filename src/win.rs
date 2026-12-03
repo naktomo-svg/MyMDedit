@@ -9,13 +9,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_SETFONT, WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -211,6 +211,47 @@ pub fn centered_over(owner: HWND, w: i32, h: i32) -> (i32, i32) {
         return (x, y);
     }
     fit_in(x, y, w, h, &info.rcWork)
+}
+
+/// The outer size of a [`DIALOG_STYLE`] window whose client area is `client` DIPs at
+/// `dpi`.
+pub fn dialog_window_size(client: (i32, i32), dpi: u32) -> (i32, i32) {
+    let mut rc = RECT { left: 0, top: 0, right: scale(client.0, dpi), bottom: scale(client.1, dpi) };
+    unsafe {
+        crate::log::if_err(
+            "AdjustWindowRectExForDpi",
+            AdjustWindowRectExForDpi(&mut rc, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
+        );
+    }
+    (width(&rc), height(&rc))
+}
+
+/// The first half of a hand-built dialog's `WM_DPICHANGED` (the system scales neither its
+/// controls nor its fonts): keeps the top-left of the system's `suggested` rectangle and
+/// sizes the frame so that `client` DIPs fit at the new `dpi`. The caller then places its
+/// controls with [`place_control`] and only after that deletes its old fonts.
+pub fn move_dialog_for_dpi(hwnd: HWND, suggested: &RECT, client: (i32, i32), dpi: u32, what: &str) {
+    let (w, h) = dialog_window_size(client, dpi);
+    unsafe {
+        crate::log::if_err(
+            what,
+            SetWindowPos(hwnd, None, suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE),
+        );
+    }
+}
+
+/// A control's rectangle in DIPs: x, y, width, height.
+pub type DipRect = (i32, i32, i32, i32);
+
+/// Moves and resizes a dialog's control to `rect` at `dpi` and gives it `font`. The
+/// control keeps its text and selection.
+pub fn place_control(hwnd: HWND, rect: DipRect, dpi: u32, font: HFONT, what: &str) {
+    let s = |v: i32| scale(v, dpi);
+    let (x, y, cx, cy) = rect;
+    unsafe {
+        crate::log::if_err(what, SetWindowPos(hwnd, None, s(x), s(y), s(cx), s(cy), SWP_NOZORDER | SWP_NOACTIVATE));
+    }
+    send(hwnd, WM_SETFONT, font.0 as usize, 1);
 }
 
 /// `(x, y)` moved as little as possible to put the `w`×`h` box inside `area`; a box

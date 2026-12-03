@@ -12,7 +12,6 @@ use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, UDM_SETBUDDY, UDM_SETPOS32, UDM_SETRANGE32, UDS_ALIGNRIGHT, UDS_ARROWKEYS, UDS_NOTHOUSANDS,
     UDS_SETBUDDYINT,
 };
-use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
@@ -24,7 +23,8 @@ use crate::log;
 use crate::settings::{AppSettings, Theme, limits};
 use crate::theme::{Palette, fill, set_control_theme};
 use crate::win::{
-    DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, scale, send, wide, window_text,
+    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, WindowData, dialog_window_size, message_font, scale,
+    send, wide, window_text,
 };
 
 /// The crate defines this only under `Win32_System_SystemServices`, a feature enabled for
@@ -111,8 +111,7 @@ impl Drop for Fonts {
 #[derive(Clone, Copy)]
 struct Placed {
     hwnd: HWND,
-    /// x, y, width, height.
-    rect: (i32, i32, i32, i32),
+    rect: DipRect,
     bold: bool,
     /// For an up-down control: the edit it sits beside, which places it (and narrows the
     /// edit) when attached; `rect` is unused.
@@ -140,17 +139,9 @@ struct DlgState {
 /// does, as the controls of a hand-built window are not scaled by the system. Called with
 /// no borrow of the state held.
 fn place(controls: &[Placed], dpi: u32, fonts: &Fonts) {
-    let s = |v: i32| scale(v, dpi);
     let font = |p: &Placed| if p.bold { fonts.1 } else { fonts.0 };
     for p in controls.iter().filter(|p| p.buddy.is_none()) {
-        let (x, y, cx, cy) = p.rect;
-        unsafe {
-            log::if_err(
-                "SettingsDialog place",
-                SetWindowPos(p.hwnd, None, s(x), s(y), s(cx), s(cy), SWP_NOZORDER | SWP_NOACTIVATE),
-            );
-        }
-        send(p.hwnd, WM_SETFONT, font(p).0 as usize, 1);
+        crate::win::place_control(p.hwnd, p.rect, dpi, font(p), "SettingsDialog place");
     }
     for p in controls {
         if let Some(buddy) = p.buddy {
@@ -163,18 +154,6 @@ fn place(controls: &[Placed], dpi: u32, fonts: &Fonts) {
             send(buddy, WM_SETTEXT, 0, text.as_ptr() as isize);
         }
     }
-}
-
-/// The outer window size whose client area is `client` DIPs at `dpi`.
-fn window_size(client: (i32, i32), dpi: u32) -> (i32, i32) {
-    let mut rc = RECT { left: 0, top: 0, right: scale(client.0, dpi), bottom: scale(client.1, dpi) };
-    unsafe {
-        log::if_err(
-            "AdjustWindowRectExForDpi",
-            AdjustWindowRectExForDpi(&mut rc, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
-        );
-    }
-    (rc.right - rc.left, rc.bottom - rc.top)
 }
 
 fn item(dlg: HWND, id: i32) -> HWND {
@@ -324,12 +303,7 @@ pub fn show(
             }
         }
 
-        let mut outer = RECT { left: 0, top: 0, right: s(420), bottom: s(560) };
-        crate::log::if_err(
-            "AdjustWindowRectExForDpi",
-            AdjustWindowRectExForDpi(&mut outer, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
-        );
-        let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
+        let (w, h) = dialog_window_size(state.client.get(), dpi);
         let (x, y) = crate::win::centered_over(owner, w, h);
 
         CreateWindowExW(
@@ -596,7 +570,7 @@ pub fn show(
 
     // Fit the window to the content.
     unsafe {
-        let (w, h) = window_size(state.client.get(), dpi);
+        let (w, h) = dialog_window_size(state.client.get(), dpi);
         crate::log::if_err("SetWindowPos", SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(theme));
@@ -748,13 +722,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let new_fonts = Fonts::at(dpi);
             // Copied out: placing sends messages that come back to this procedure.
             let controls = state.layout.borrow().clone();
-            let (w, h) = window_size(state.client.get(), dpi);
-            unsafe {
-                log::if_err(
-                    "SettingsDialog DPI SetWindowPos",
-                    SetWindowPos(hwnd, None, suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE),
-                );
-            }
+            crate::win::move_dialog_for_dpi(
+                hwnd,
+                &suggested,
+                state.client.get(),
+                dpi,
+                "SettingsDialog DPI SetWindowPos",
+            );
             place(&controls, dpi, &new_fonts);
             // The old fonts are deleted only now that no control uses them.
             let old = state.fonts.replace(Some(new_fonts));

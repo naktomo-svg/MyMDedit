@@ -9,14 +9,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
-use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 use crate::log;
 use crate::theme::{Palette, fill, set_control_theme};
-use crate::win::{DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, scale, send, window_text};
+use crate::win::{
+    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, WindowData, dialog_window_size, message_font, scale,
+    send, window_text,
+};
 
 const IDC_LINE: i32 = 10;
 
@@ -39,6 +41,9 @@ pub fn parse_line_number(input: &str, line_count: usize) -> Option<usize> {
     Some(n.clamp(1, line_count.max(1)))
 }
 
+/// The client area's size in DIPs.
+const CLIENT: (i32, i32) = (300, 118);
+
 struct DlgState {
     palette: Palette,
     line_count: usize,
@@ -46,6 +51,11 @@ struct DlgState {
     result: RefCell<Option<usize>>,
     bg_brush: HBRUSH,
     field_brush: HBRUSH,
+    /// Every control and its rectangle in DIPs, for placing it again when the DPI
+    /// changes.
+    layout: RefCell<Vec<(HWND, DipRect)>>,
+    /// The font the controls use now; `None` until the dialog is built.
+    font: RefCell<Option<Font>>,
 }
 
 impl Drop for DlgState {
@@ -57,7 +67,8 @@ impl Drop for DlgState {
     }
 }
 
-/// Deletes the dialog's font on every exit path, including the early `?` returns.
+/// Deletes the dialog's font on every exit path, including the early `?` returns, and when
+/// a DPI change replaces it.
 struct Font(HFONT);
 
 impl Drop for Font {
@@ -84,12 +95,14 @@ pub fn show(
         result: RefCell::new(None),
         bg_brush: unsafe { CreateSolidBrush(palette.window_bg) },
         field_brush: unsafe { CreateSolidBrush(palette.editor_bg) },
+        layout: RefCell::new(Vec::new()),
+        font: RefCell::new(None),
     });
 
     let dpi = crate::win::dpi_of(owner);
     let s = |v: i32| scale(v, dpi);
-    let font = Font(message_font(dpi, false));
-    let (client_w, client_h) = (300, 118);
+    let dlg_font = Font(message_font(dpi, false));
+    let ui_font = dlg_font.0;
 
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -111,12 +124,7 @@ pub fn show(
             }
         }
 
-        let mut outer = RECT { left: 0, top: 0, right: s(client_w), bottom: s(client_h) };
-        crate::log::if_err(
-            "AdjustWindowRectExForDpi",
-            AdjustWindowRectExForDpi(&mut outer, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
-        );
-        let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
+        let (w, h) = dialog_window_size(CLIENT, dpi);
         let (x, y) = crate::win::centered_over(owner, w, h);
 
         CreateWindowExW(
@@ -136,11 +144,16 @@ pub fn show(
     };
     // Cleared again before the state is freed, on every way out of this function.
     let state = WindowData::attach(hwnd, state);
+    // Owned by the state from here: deleted after the window, and replaceable on a DPI
+    // change.
+    *state.font.borrow_mut() = Some(dlg_font);
     crate::theme::set_title_bar_dark(hwnd, palette.dark);
 
     // The first control that could not be created: a dialog without its input field
     // cannot do its job, so it is not shown (the caller reports it).
     let failed: RefCell<Option<windows::core::Error>> = RefCell::new(None);
+    // Each control's DIP rectangle, for placing it again when the DPI changes.
+    let placed: RefCell<Vec<(HWND, DipRect)>> = RefCell::new(Vec::new());
     let make = |class: PCWSTR, text: &str, style: u32, ex: u32, id: i32, x: i32, y: i32, cx: i32, cy: i32| -> HWND {
         let text = HSTRING::from(text);
         unsafe {
@@ -162,7 +175,8 @@ pub fn show(
                 failed.borrow_mut().get_or_insert(e);
                 HWND::default()
             });
-            send(h, WM_SETFONT, font.0.0 as usize, 1);
+            send(h, WM_SETFONT, ui_font.0 as usize, 1);
+            placed.borrow_mut().push((h, (x, y, cx, cy)));
             h
         }
     };
@@ -187,6 +201,7 @@ pub fn show(
         }
         return Err(e);
     }
+    *state.layout.borrow_mut() = placed.take();
     set_control_theme(edit, palette.dark, "DarkMode_CFD");
     for h in [ok, cancel] {
         set_control_theme(h, palette.dark, "DarkMode_Explorer");
@@ -260,6 +275,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 },
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Moved to a monitor of another DPI: as in the 設定 dialog, keep the top-left the
+            // system suggests, size the frame for the content at the new DPI, then place
+            // the controls again (the field keeps the text being typed).
+            let dpi = u32::from(crate::win::hiword(wparam.0));
+            let Some(suggested) = (unsafe { crate::win::lparam_ref::<RECT>(lparam) }).copied() else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
+            let new_font = Font(message_font(dpi, false));
+            // Copied out: placing sends messages that come back to this procedure.
+            let controls = state.layout.borrow().clone();
+            crate::win::move_dialog_for_dpi(hwnd, &suggested, CLIENT, dpi, "GotoDialog DPI SetWindowPos");
+            for (h, rect) in controls {
+                crate::win::place_control(h, rect, dpi, new_font.0, "GotoDialog place");
+            }
+            // The old font is deleted only now that no control uses it.
+            let old = state.font.replace(Some(new_font));
+            drop(old);
             LRESULT(0)
         }
         DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | ID_OK as isize),
