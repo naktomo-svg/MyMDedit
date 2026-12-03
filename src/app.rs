@@ -629,7 +629,7 @@ struct FindData {
     replace: [u16; 512],
 }
 
-/// `App::busy` held from `App::try_busy` until dropped, so no early return or `?` can
+/// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
 /// leave it set — a stuck `busy` refuses every later modal command and every close.
 struct Busy<'a>(&'a Cell<bool>);
 
@@ -645,6 +645,42 @@ impl<'a> Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.set(false);
+    }
+}
+
+/// Proof that a modal of ours may be shown now, from `App::modal` until dropped. Every
+/// `App` method that shows modal UI (a prompt, a picker, a dialog, a popup menu, a
+/// browser launch that can pump DDE messages) takes `&ModalScope`, so none can be called
+/// without one — which method is modal is stated by its signature, not by a list.
+///
+/// Dropping it frees `busy` first and then runs `then` (`App::deliver_deferred`: what
+/// arrived while the modal was up), once, on every way out of the scope.
+struct ModalScope<'a> {
+    busy: Option<Busy<'a>>,
+    then: Option<Box<dyn FnOnce() + 'a>>,
+}
+
+impl<'a> ModalScope<'a> {
+    /// `None` when `flag` is already held (another modal is up); `then` is not run.
+    fn try_take(flag: &'a Cell<bool>, then: impl FnOnce() + 'a) -> Option<Self> {
+        let busy = Busy::try_take(flag)?;
+        Some(ModalScope { busy: Some(busy), then: Some(Box::new(then)) })
+    }
+
+    /// Ends the scope without running `then`: what waited stays queued for the end of
+    /// the next modal (when the session is about to end, nothing new may appear).
+    fn release_without_delivering(mut self) {
+        self.then = None;
+    }
+}
+
+impl Drop for ModalScope<'_> {
+    fn drop(&mut self) {
+        // Freed first: what `then` delivers takes it again for its own prompts.
+        drop(self.busy.take());
+        if let Some(then) = self.then.take() {
+            then();
+        }
     }
 }
 
@@ -801,9 +837,11 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         "Startup",
         "サンプル文書を表示できませんでした。",
     );
-    if let Some(path) = launch_file {
+    if let Some(path) = launch_file
+        && let Some(modal) = app.modal()
+    {
         // Falls back to the sample document (with the error banner) if unreadable.
-        app.open_path(&path);
+        app.open_path(&modal, &path);
     }
     app.rebuild_recent_menu();
     preview::start(&app, ui.hwnd);
@@ -857,6 +895,13 @@ fn push_banner_message(messages: &mut Vec<String>, message: &str) {
 /// The banner for a failed read: `message` (which names the file) and then the cause.
 fn file_error_message(message: &str, e: &ReadError) -> String {
     format!("{message} ({e})")
+}
+
+/// The "can't do that now" answer to a click or a key.
+fn beep() {
+    unsafe {
+        let _ = MessageBeep(MB_OK);
+    }
 }
 
 fn is_dark(theme: Theme) -> bool {
@@ -1564,9 +1609,20 @@ impl App {
         (st.zoom, st.scroll_ratio)
     }
 
-    /// Takes the modal re-entrancy guard; `None` when a modal of ours is already up.
-    fn try_busy(&self) -> Option<Busy<'_>> {
-        Busy::try_take(&self.busy)
+    /// Takes the modal re-entrancy guard; `None` when a modal of ours is already up. When
+    /// the scope ends, what waited for it is delivered (`deliver_deferred`).
+    fn modal(&self) -> Option<ModalScope<'_>> {
+        ModalScope::try_take(&self.busy, || self.deliver_deferred())
+    }
+
+    /// `modal` for something the user just asked for: refused, it beeps rather than
+    /// doing nothing without a word.
+    fn modal_or_beep(&self) -> Option<ModalScope<'_>> {
+        let modal = self.modal();
+        if modal.is_none() {
+            beep();
+        }
+        modal
     }
 
     /// Changes the editor makes until the guard drops are the app's own, not the user's.
@@ -1738,7 +1794,7 @@ impl App {
         self.persist_settings(|s| s.custom_colors = colors);
     }
 
-    fn open_settings(&self) {
+    fn open_settings(&self, _modal: &ModalScope) {
         let (current, fonts) = {
             let st = self.state.borrow();
             (st.settings.current().clone(), st.installed_fonts.clone())
@@ -1845,21 +1901,19 @@ impl App {
 
     /// Step 1 of opening from a recent folder: confirm the folder can be listed, off the
     /// UI thread — an unreachable network drive blocks for the SMB/DNS timeout.
-    fn open_from_recent(&self, index: usize) {
+    /// Taken under `ModalScope` like the modal commands, though it shows nothing itself:
+    /// a result it picks up is delivered (with its prompt and picker) as the scope ends.
+    fn open_from_recent(&self, _modal: &ModalScope, index: usize) {
         let Some(folder) = self.current_settings().recent_folders.get(index).cloned() else {
             return;
         };
         let probing = self.state.borrow().probing_folder.clone();
         if probing.as_deref() == Some(folder.as_str()) {
             // The same folder again. A doorbell may have been lost; pick up a result that
-            // is already there.
-            if self.collect_probe_result() {
-                self.deliver_deferred();
-            } else {
+            // is already there (delivered when `_modal` ends).
+            if !self.collect_probe_result() {
                 // Still checking (an unreachable network drive takes a while).
-                unsafe {
-                    let _ = MessageBeep(MB_OK);
-                }
+                beep();
             }
             return;
         }
@@ -1906,31 +1960,36 @@ impl App {
         found
     }
 
-    /// Handles what waited for a modal dialog to close, unless one is up; then it is
-    /// retried when that dialog's command finishes (see `command`): a waiting probe
-    /// result (it opens a discard prompt and a file picker, which must never stack on
-    /// another modal) and a disk check whose result was dropped.
+    /// Handles what waited for a modal dialog to close, unless one is up; then it runs
+    /// again when that modal's `ModalScope` ends: a waiting probe result (it opens a
+    /// discard prompt and a file picker, which must never stack on another modal) and a
+    /// disk check whose result was dropped.
     fn deliver_deferred(&self) {
         // Once closing is decided the window may already be destroyed (終了 runs
         // DestroyWindow inside its command): a prompt owned by it must not appear.
         if self.close_confirmed.get() {
             return;
         }
-        let Some(busy) = self.try_busy() else { return };
+        let Some(modal) = self.modal() else { return };
         let pending = self.pending_probe.borrow_mut().take();
-        if let Some((folder, result)) = pending {
-            self.on_folder_probed(&folder, result);
-        }
-        drop(busy);
-        if self.disk_recheck.take() {
-            self.check_external_change();
+        match pending {
+            // When `modal` ends this runs again for the rest: the disk recheck, and a
+            // newer probe result that arrived while this one's prompts were up.
+            Some((folder, result)) => self.on_folder_probed(&modal, &folder, result),
+            None => {
+                // Nothing of its own was shown: coming back here would only loop.
+                modal.release_without_delivering();
+                if self.disk_recheck.take() {
+                    self.check_external_change();
+                }
+            }
         }
     }
 
     /// Step 2: the probe's verdict. Only "not found" drops the entry; access denied or
     /// a disconnected drive are likely temporary and the entry is the way back. A verdict
     /// on a folder that is no longer the one being probed is stale and dropped.
-    fn on_folder_probed(&self, probed: &str, result: std::io::Result<()>) {
+    fn on_folder_probed(&self, modal: &ModalScope, probed: &str, result: std::io::Result<()>) {
         let folder = {
             let mut st = self.state.borrow_mut();
             if st.probing_folder.as_deref() != Some(probed) {
@@ -1974,7 +2033,7 @@ impl App {
         // The discard prompt comes after the probe, so a stale entry never asks
         // 「保存しますか」 only to abort; and before the picker, so a save it triggers is
         // never followed by loading a pre-save snapshot of that file.
-        if !self.confirm_discard(false) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
         match dialogs::open_file(self.hwnd(), Some(Path::new(&folder))) {
@@ -1994,13 +2053,13 @@ impl App {
     /// is cancelled leaves the document dirty, which reads as "not safe".
     /// `fail_open` decides what an undisplayable prompt means (true only for closing
     /// the window, so it can never become unclosable).
-    fn confirm_discard(&self, fail_open: bool) -> bool {
+    fn confirm_discard(&self, modal: &ModalScope, fail_open: bool) -> bool {
         if !self.state.borrow().doc.dirty() {
             return true;
         }
         match dialogs::confirm_discard(self.hwnd()) {
             Ok(DiscardChoice::Save) => {
-                self.save();
+                self.save(modal);
                 !self.state.borrow().doc.dirty()
             }
             Ok(DiscardChoice::Discard) => true,
@@ -2012,8 +2071,8 @@ impl App {
         }
     }
 
-    fn new_document(&self) {
-        if !self.confirm_discard(false) {
+    fn new_document(&self, modal: &ModalScope) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
         self.load_document(
@@ -2024,10 +2083,10 @@ impl App {
         );
     }
 
-    fn open(&self) {
+    fn open(&self, modal: &ModalScope) {
         // Gate before the picker: a save the gate triggers must never be followed by
         // loading a pre-save snapshot of the file it just wrote.
-        if !self.confirm_discard(false) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
         match dialogs::open_file(self.hwnd(), None) {
@@ -2037,8 +2096,8 @@ impl App {
         }
     }
 
-    fn open_path(&self, path: &Path) {
-        if !self.confirm_discard(false) {
+    fn open_path(&self, modal: &ModalScope, path: &Path) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
         self.read_and_apply(path, "OpenFile", "ファイルを開けませんでした");
@@ -2073,13 +2132,11 @@ impl App {
         if self.close_confirmed.get() {
             return;
         }
-        let Some(busy) = self.try_busy() else {
+        let Some(modal) = self.modal() else {
             log::error("FileDrop", format!("ignored a drop while a dialog is open: {}", path.display()));
             return;
         };
-        self.open_path(&path);
-        drop(busy);
-        self.deliver_deferred();
+        self.open_path(&modal, &path);
     }
 
     /// On failure the current document is deliberately left untouched. `what` is the
@@ -2101,13 +2158,13 @@ impl App {
         }
     }
 
-    fn save(&self) {
+    fn save(&self, modal: &ModalScope) {
         let (path, format, recorded, name) = {
             let st = self.state.borrow();
             (st.doc.path().map(Path::to_path_buf), st.doc.format(), st.doc.disk_stamp(), st.doc.name().to_owned())
         };
         let Some(path) = path else {
-            self.save_as();
+            self.save_as(modal);
             return;
         };
         if let Some(recorded) = recorded
@@ -2136,7 +2193,7 @@ impl App {
         self.record_recent_folder(&path);
     }
 
-    fn save_as(&self) {
+    fn save_as(&self, _modal: &ModalScope) {
         let (name, format) = {
             let st = self.state.borrow();
             (st.doc.name().to_owned(), st.doc.format())
@@ -2247,8 +2304,8 @@ impl App {
         let Some((checked_path, checked_stamp, change)) = self.disk_rx.try_iter().last() else { return };
         self.disk_check_running.set(false);
         // Our own modal is up: the result may be stale by the time it closes, so check
-        // again then (`deliver_deferred`).
-        let Some(busy) = self.try_busy() else {
+        // again then (`deliver_deferred`, as that modal's scope ends).
+        let Some(_modal) = self.modal() else {
             self.disk_recheck.set(true);
             return;
         };
@@ -2271,14 +2328,13 @@ impl App {
                 }
             }
         }
-        drop(busy);
-        self.deliver_deferred();
     }
 
-    fn exit(&self) {
-        if !self.confirm_discard(false) {
+    fn exit(&self, modal: &ModalScope) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
+        // Set before the scope ends: what it would deliver must not appear any more.
         self.close_confirmed.set(true);
         unsafe {
             let _ = DestroyWindow(self.hwnd());
@@ -2300,17 +2356,18 @@ impl App {
         // Another modal dialog is already up: don't stack a prompt on it. The block
         // reason stays, so the user sees why and can choose there; it goes once the
         // document is clean again (`mark_clean`) or the session is cancelled.
-        let Some(busy) = self.try_busy() else { return false };
+        let Some(modal) = self.modal() else { return false };
         // An undisplayable prompt blocks rather than discards: the shutdown screen still
         // lets the user end the session deliberately.
-        let ok = self.confirm_discard(false);
-        drop(busy);
+        let ok = self.confirm_discard(&modal, false);
         if ok {
+            // The session is about to end: no prompt or picker for what waited (it stays
+            // queued, should the session be cancelled after all).
+            modal.release_without_delivering();
             self.release_shutdown_block();
-        } else {
-            // The session continues: hand over anything that waited for this prompt.
-            self.deliver_deferred();
         }
+        // Otherwise the session continues: as `modal` ends, what waited for this prompt
+        // is handed over.
         ok
     }
 
@@ -2323,19 +2380,19 @@ impl App {
     fn on_close_request(&self) {
         // A modal dialog of ours is up (its own loop delivered this, e.g. from the taskbar).
         // Closing under it would stack a second prompt; the user can close once it's gone.
-        let Some(busy) = self.try_busy() else { return };
+        let Some(modal) = self.modal() else { return };
         // The prompt below is itself a modal: while it is up, a second WM_CLOSE or a
         // folder-probe result must wait like they do for any other modal.
-        let close = self.close_confirmed.get() || self.confirm_discard(true);
-        drop(busy);
+        let close = self.close_confirmed.get() || self.confirm_discard(&modal, true);
         if close {
+            // Set before the scope ends, so it delivers nothing to a closing window.
             self.close_confirmed.set(true);
+            drop(modal);
             unsafe {
                 let _ = DestroyWindow(self.hwnd());
             }
-        } else {
-            self.deliver_deferred();
         }
+        // Otherwise what waited for the prompt is handed over as `modal` ends.
     }
 
     // ---- editing -------------------------------------------------------------------
@@ -2390,7 +2447,7 @@ impl App {
     }
 
     /// 見出しへ移動: the document's headings as a popup menu at the editor's top-left.
-    fn show_outline(&self) {
+    fn show_outline(&self, _modal: &ModalScope) {
         let editor = self.editor();
         let Ok(text) = editor.text().inspect_err(|e| log::error("show_outline", e)) else { return };
         let headings = md_ops::headings(&text);
@@ -2423,7 +2480,7 @@ impl App {
     }
 
     /// 行へ移動: asks for a line number and puts the caret at that line's start.
-    fn goto_line(&self) {
+    fn goto_line(&self, _modal: &ModalScope) {
         let editor = self.editor();
         let Ok((text, start, _)) = editor.text_and_selection().inspect_err(|e| log::error("goto_line", e)) else {
             return;
@@ -2459,11 +2516,11 @@ impl App {
         Some(menu)
     }
 
-    fn show_dropdown(&self, button_id: u16) {
+    /// The toolbar button's menu. Returns the chosen command, which the caller runs once
+    /// the modal scope is over: run in here, a modal command would be refused.
+    fn show_dropdown(&self, _modal: &ModalScope, button_id: u16) -> Option<u16> {
         let ui = self.ui.get();
-        let Some(index) = TOOL_BUTTONS.iter().position(|b| b.id == button_id) else {
-            return;
-        };
+        let index = TOOL_BUTTONS.iter().position(|b| b.id == button_id)?;
         let button = ui.buttons[index];
         let items: &[(u16, &str)] = if button_id == ID_HEADING {
             &[(ID_H1, "見出し1\t# 見出し"), (ID_H2, "見出し2\t## 見出し"), (ID_H3, "見出し3\t### 見出し")]
@@ -2478,10 +2535,8 @@ impl App {
                 (ID_TASK, "タスクリスト\t- [ ] タスク"),
             ]
         };
-        let Some(menu) = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text))) else {
-            return;
-        };
-        unsafe {
+        let menu = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text)))?;
+        let cmd = unsafe {
             let mut rc = RECT::default();
             let _ = GetWindowRect(button, &mut rc);
             let cmd = TrackPopupMenu(
@@ -2494,24 +2549,22 @@ impl App {
                 None,
             );
             let _ = DestroyMenu(menu);
-            if cmd.0 != 0 {
-                self.command(cmd.0 as u16);
-            } else {
-                self.editor().focus();
-            }
-        }
+            cmd.0
+        };
+        // TrackPopupMenu answers 0 for "none chosen"; the ids are this menu's own u16s.
+        u16::try_from(cmd).ok().filter(|&c| c != 0)
     }
 
     // ---- help ------------------------------------------------------------------------
 
-    fn show_shortcuts(&self) {
+    fn show_shortcuts(&self, _modal: &ModalScope) {
         if let Err(e) = dialogs::show_shortcuts(self.hwnd(), &shortcut_help_text()) {
             self.report_error("Shortcuts", "ショートカット一覧を表示できませんでした。", Some(&e));
         }
         self.editor().focus();
     }
 
-    fn show_about(&self) {
+    fn show_about(&self, _modal: &ModalScope) {
         let text = dialogs::about_text(
             env!("CARGO_PKG_VERSION"),
             env!("MYMDEDIT_COPYRIGHT"),
@@ -2526,7 +2579,8 @@ impl App {
         self.editor().focus();
     }
 
-    fn open_project_page(&self, page: ProjectPage) {
+    /// Modal too: ShellExecuteEx can pump messages (DDE) while it starts the browser.
+    fn open_project_page(&self, _modal: &ModalScope, page: ProjectPage) {
         if let Err(e) = dialogs::open_project_page(self.hwnd(), page) {
             self.report_open_failure(page, &e);
         }
@@ -2609,7 +2663,7 @@ impl App {
         self.update_ui(|ui| ui.find_dialog = dialog);
     }
 
-    fn find_message_box(&self, text: &str) {
+    fn find_message_box(&self, _modal: &ModalScope, text: &str) {
         let owner = self.ui.get().find_dialog;
         let owner = if owner.is_invalid() { self.hwnd() } else { owner };
         win::message_box(Some(owner), text, MB_OK | MB_ICONINFORMATION);
@@ -2639,23 +2693,16 @@ impl App {
         // does not disable it. Acting now would change the text under that modal (行へ移動
         // has already counted the lines; the reload prompt has already read `dirty`).
         // Its message boxes are modals too, so it takes `busy` like any modal command.
-        let Some(busy) = self.try_busy() else {
-            unsafe {
-                let _ = MessageBeep(MB_OK);
-            }
-            return;
-        };
-        self.find_or_replace(flags, query, replacement);
-        drop(busy);
-        self.deliver_deferred();
+        let Some(modal) = self.modal_or_beep() else { return };
+        self.find_or_replace(&modal, flags, query, replacement);
     }
 
-    fn find_or_replace(&self, flags: FINDREPLACE_FLAGS, query: Vec<u16>, replacement: Vec<u16>) {
+    fn find_or_replace(&self, modal: &ModalScope, flags: FINDREPLACE_FLAGS, query: Vec<u16>, replacement: Vec<u16>) {
         let case = flags.contains(FR_MATCHCASE);
         let whole = flags.contains(FR_WHOLEWORD);
         let editor = self.editor();
         if query.is_empty() {
-            self.find_message_box("検索する文字列を入力してください");
+            self.find_message_box(modal, "検索する文字列を入力してください");
             return;
         }
 
@@ -2665,14 +2712,14 @@ impl App {
             let Ok(text) = editor.text().inspect_err(|e| log::error("find_or_replace", e)) else { return };
             let matches = search::find_all(&text, &query, case, whole);
             let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
-                self.find_message_box("一致する文字列が見つかりませんでした");
+                self.find_message_box(modal, "一致する文字列が見つかりませんでした");
                 return;
             };
             // One replacement over the span covering every match: one undo step, one
             // re-render.
             editor.set_selection(start, end - start);
             editor.replace_selection(&new);
-            self.find_message_box(&format!("{}件を置換しました", matches.len()));
+            self.find_message_box(modal, &format!("{}件を置換しました", matches.len()));
             return;
         }
 
@@ -2699,48 +2746,18 @@ impl App {
         };
         match found {
             Some(i) => self.select_and_reveal(i, query.len()),
-            None => self.find_message_box("見つかりませんでした"),
+            None => self.find_message_box(modal, "見つかりませんでした"),
         }
     }
 
     // ---- dispatch --------------------------------------------------------------------
 
+    /// Commands that show no modal UI run here; the others go to `modal_command`. Which
+    /// is which is not a list: a method that shows modal UI takes `&ModalScope`, and none
+    /// can be had in this function.
     fn command(&self, id: u16) {
-        // Commands that open modal UI must not nest (e.g. a shortcut forwarded from the
-        // WebView while a dialog is already up). A popup menu (TrackPopupMenu) is a modal
-        // loop too: a folder-probe result arriving during it must wait.
-        let modal = matches!(
-            id,
-            ID_NEW
-                | ID_OPEN
-                | ID_SAVE
-                | ID_SAVE_AS
-                | ID_EXIT
-                | ID_SETTINGS
-                | ID_GOTO_LINE
-                | ID_OUTLINE
-                | ID_HEADING
-                | ID_MORE
-                | ID_SHORTCUTS
-                | ID_ABOUT
-                // ShellExecuteEx can pump messages (DDE) while it starts the browser.
-                | ID_HELP_GITHUB
-                | ID_HELP_RELEASES
-        ) || (ID_RECENT_BASE..ID_RECENT_END).contains(&id);
-        let busy = match modal {
-            true => match self.try_busy() {
-                Some(b) => Some(b),
-                None => return,
-            },
-            false => None,
-        };
         let editor = self.editor();
         match id {
-            ID_NEW => self.new_document(),
-            ID_OPEN => self.open(),
-            ID_SAVE => self.save(),
-            ID_SAVE_AS => self.save_as(),
-            ID_EXIT => self.exit(),
             ID_UNDO => editor.undo(),
             ID_REDO => editor.redo(),
             ID_CUT => editor.cut(),
@@ -2749,14 +2766,12 @@ impl App {
             ID_SELECT_ALL => editor.select_all(),
             ID_FIND => self.show_find(false),
             ID_REPLACE => self.show_find(true),
-            ID_SETTINGS => self.open_settings(),
             ID_ZOOM_IN => self.zoom_by(ZOOM_STEP),
             ID_ZOOM_OUT => self.zoom_by(-ZOOM_STEP),
             ID_ZOOM_RESET => self.set_zoom(100),
             ID_ERROR_CLOSE => self.dismiss_error(),
             ID_BOLD => self.apply_op(|t, s, l| md_ops::wrap_selection(t, s, l, "**", "**", "太字")),
             ID_ITALIC => self.apply_op(|t, s, l| md_ops::wrap_selection(t, s, l, "*", "*", "斜体")),
-            ID_HEADING | ID_MORE => self.show_dropdown(id),
             ID_H1 | ID_H2 | ID_H3 => {
                 let level = (id - ID_H1 + 1) as usize;
                 self.apply_op(|t, s, _| md_ops::set_heading(t, s, level));
@@ -2774,23 +2789,50 @@ impl App {
             ID_STRIKE => self.apply_op(|t, s, l| md_ops::wrap_selection(t, s, l, "~~", "~~", "取り消し線")),
             ID_CODE_BLOCK => self.apply_op(md_ops::code_block),
             ID_TASK => self.apply_op(md_ops::toggle_task),
-            ID_GOTO_LINE => self.goto_line(),
-            ID_OUTLINE => self.show_outline(),
-            ID_SHORTCUTS => self.show_shortcuts(),
-            ID_HELP_GITHUB => self.open_project_page(ProjectPage::Repository),
-            ID_HELP_RELEASES => self.open_project_page(ProjectPage::LatestRelease),
-            ID_ABOUT => self.show_about(),
-            id if (ID_RECENT_BASE..ID_RECENT_END).contains(&id) => {
-                self.open_from_recent((id - ID_RECENT_BASE) as usize)
-            }
-            _ => {}
+            ID_HEADING | ID_MORE => return self.dropdown_command(id),
+            _ => return self.modal_command(id),
         }
         if matches!(id, ID_UNDO | ID_REDO | ID_CUT | ID_COPY | ID_PASTE | ID_SELECT_ALL | ID_ERROR_CLOSE) {
             editor.focus();
         }
-        if let Some(busy) = busy {
-            drop(busy);
-            self.deliver_deferred();
+    }
+
+    /// Commands that show modal UI. They must not nest (e.g. a shortcut forwarded from the
+    /// WebView while a dialog is already up): one refused beeps. When the scope ends, what
+    /// arrived meanwhile (a folder-probe result, a disk check) is delivered.
+    fn modal_command(&self, id: u16) {
+        let index = id.wrapping_sub(ID_RECENT_BASE) as usize;
+        let action: fn(&App, &ModalScope, usize) = match id {
+            ID_NEW => |app, modal, _| app.new_document(modal),
+            ID_OPEN => |app, modal, _| app.open(modal),
+            ID_SAVE => |app, modal, _| app.save(modal),
+            ID_SAVE_AS => |app, modal, _| app.save_as(modal),
+            ID_EXIT => |app, modal, _| app.exit(modal),
+            ID_SETTINGS => |app, modal, _| app.open_settings(modal),
+            ID_GOTO_LINE => |app, modal, _| app.goto_line(modal),
+            ID_OUTLINE => |app, modal, _| app.show_outline(modal),
+            ID_SHORTCUTS => |app, modal, _| app.show_shortcuts(modal),
+            ID_ABOUT => |app, modal, _| app.show_about(modal),
+            ID_HELP_GITHUB => |app, modal, _| app.open_project_page(modal, ProjectPage::Repository),
+            ID_HELP_RELEASES => |app, modal, _| app.open_project_page(modal, ProjectPage::LatestRelease),
+            id if (ID_RECENT_BASE..ID_RECENT_END).contains(&id) => {
+                |app, modal, index| app.open_from_recent(modal, index)
+            }
+            _ => return, // Not a command (nothing to refuse, so no beep).
+        };
+        let Some(modal) = self.modal_or_beep() else { return };
+        action(self, &modal, index);
+    }
+
+    /// A toolbar button's menu (a popup menu is a modal loop too). The chosen command runs
+    /// after the menu's scope is over, so it is refused only if it would nest itself.
+    fn dropdown_command(&self, id: u16) {
+        let Some(modal) = self.modal_or_beep() else { return };
+        let chosen = self.show_dropdown(&modal, id);
+        drop(modal);
+        match chosen {
+            Some(cmd) => self.command(cmd),
+            None => self.editor().focus(),
         }
     }
 
@@ -3156,8 +3198,50 @@ unsafe extern "system" fn button_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{Busy, SuppressDirty, push_banner_message};
+    use super::{Busy, ModalScope, SuppressDirty, push_banner_message};
     use std::cell::Cell;
+
+    /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
+    /// takes the guard itself), however the scope ends; a refused scope runs nothing.
+    #[test]
+    fn modal_scope_frees_the_guard_then_delivers_once() {
+        let flag = Cell::new(false);
+        let runs = Cell::new(0);
+        let then = || {
+            assert!(!flag.get(), "the guard is free when the follow-up runs");
+            runs.set(runs.get() + 1);
+        };
+        let scope = ModalScope::try_take(&flag, then).expect("free");
+        assert!(ModalScope::try_take(&flag, || runs.set(100)).is_none(), "a second modal is refused");
+        assert!(flag.get(), "refusing leaves the first scope's guard in place");
+        assert_eq!(runs.get(), 0, "neither has delivered yet");
+        drop(scope);
+        assert_eq!((flag.get(), runs.get()), (false, 1));
+
+        // An early return (here, `?`) ends the scope the same way.
+        let early = || -> Option<()> {
+            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1))?;
+            None?
+        };
+        assert_eq!(early(), None);
+        assert_eq!((flag.get(), runs.get()), (false, 2));
+
+        // Ended without delivering: the guard is freed, the follow-up never runs.
+        ModalScope::try_take(&flag, || runs.set(100)).expect("free").release_without_delivering();
+        assert_eq!((flag.get(), runs.get()), (false, 2));
+    }
+
+    /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
+    /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
+    #[test]
+    fn deferred_work_is_delivered_by_the_scope_only() {
+        let source = include_str!("app.rs");
+        let by_hand = source.matches(concat!("drop(", "busy)")).count();
+        assert_eq!(by_hand, 0, "end the modal by dropping its ModalScope");
+        let calls = source.matches(concat!(".deliver_", "deferred()")).count();
+        // `App::modal`'s follow-up and the folder-probe doorbell (no modal of its own).
+        assert_eq!(calls, 2, "a new deliver_deferred() call: should it be a ModalScope instead?");
+    }
 
     #[test]
     fn banner_keeps_recent_messages() {
