@@ -2829,7 +2829,7 @@ impl App {
     }
 
     /// A toolbar button's menu (a popup menu is a modal loop too). The chosen command runs
-    /// after the menu's scope is over, so it is refused only if it would nest itself.
+    /// inside the menu's scope, before what waited on it is delivered.
     fn dropdown_command(&self, id: u16) {
         let Some(modal) = self.modal_or_beep() else { return };
         // The chosen command runs inside the scope, before what arrived while the menu
