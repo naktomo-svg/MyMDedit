@@ -22,10 +22,60 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCSTR, w};
 
+use crate::line_endings::{self, LineEnding};
 use crate::md_ops::Edit;
-use crate::win::{send, wide};
+use crate::win::send;
 
 const CP_UTF16: u32 = 1200;
+
+/// Why text could not be handed to or taken from the editor in full. Either way the
+/// caller must not go on as if it had been: a save would write an empty or cut-short
+/// document over the file, an open would let the next save do the same.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TextError {
+    /// RichEdit answered this message with failure (out of memory, for one).
+    Refused(&'static str),
+    /// The editor holds (or handed back) `actual` UTF-16 units where `expected` were
+    /// handed over (or announced).
+    Length { expected: usize, actual: usize },
+}
+
+impl std::fmt::Display for TextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TextError::Refused(message) => write!(f, "{message} failed"),
+            TextError::Length { expected, actual } => {
+                write!(f, "the editor text is {actual} UTF-16 units long where {expected} were expected")
+            }
+        }
+    }
+}
+
+/// `text` as the editor stores it: every line break a lone `\r`. Normalized here rather
+/// than left to RichEdit, which drops `\r\r\n` altogether (two lines become one), and so
+/// that the length the editor must end up with is known exactly.
+pub fn editor_units(text: &str) -> Vec<u16> {
+    line_endings::normalize(text, LineEnding::Cr).encode_utf16().collect()
+}
+
+/// `EM_GETTEXTLENGTHEX`'s answer as a length; it is negative (`E_INVALIDARG`) on failure.
+fn text_length(answer: isize) -> Result<usize, TextError> {
+    usize::try_from(answer).map_err(|_| TextError::Refused("EM_GETTEXTLENGTHEX"))
+}
+
+/// The editor ended up holding `actual` units where `expected` were handed to it.
+fn check_length(expected: usize, actual: usize) -> Result<(), TextError> {
+    if expected == actual { Ok(()) } else { Err(TextError::Length { expected, actual }) }
+}
+
+/// `buf` after `EM_GETTEXTEX` copied `copied` units into it, `len` having been announced:
+/// anything other than all of them is a failure, never a shorter text.
+fn received_text(mut buf: Vec<u16>, len: usize, copied: isize) -> Result<Vec<u16>, TextError> {
+    let copied = usize::try_from(copied).unwrap_or(0);
+    check_length(len, copied)?;
+    buf.truncate(len);
+    Ok(buf)
+}
 
 /// A RichEdit selection as (start, length), kept inside the text. RichEdit can report
 /// a position past the last character (its final paragraph mark), and slicing the text
@@ -34,6 +84,14 @@ pub fn clamp_selection(a: i32, b: i32, len: usize) -> (usize, usize) {
     let a = (a.max(0) as usize).min(len);
     let b = (b.max(0) as usize).min(len);
     (a.min(b), a.abs_diff(b))
+}
+
+/// `face` as the UTF-16 for a face-name field of `field_len` units (NUL included), or
+/// `None` when it does not fit whole. Never cut short: a name cut short is some other font
+/// or none, and cutting can split a surrogate pair. A NUL inside would cut it just the same.
+fn face_name(face: &str, field_len: usize) -> Option<Vec<u16>> {
+    let units: Vec<u16> = face.encode_utf16().collect();
+    (units.len() < field_len && !units.contains(&0)).then_some(units)
 }
 
 #[derive(Clone, Copy)]
@@ -82,14 +140,16 @@ impl Editor {
         self.0
     }
 
-    pub fn len(&self) -> usize {
+    /// The text's length in UTF-16 units.
+    fn len(&self) -> Result<usize, TextError> {
         let gtl = GETTEXTLENGTHEX { flags: GTL_NUMCHARS | GTL_PRECISE, codepage: CP_UTF16 };
-        send(self.0, EM_GETTEXTLENGTHEX, &gtl as *const _ as usize, 0).max(0) as usize
+        text_length(send(self.0, EM_GETTEXTLENGTHEX, &gtl as *const _ as usize, 0))
     }
 
-    /// The whole text, line breaks as lone `\r`.
-    pub fn text(&self) -> Vec<u16> {
-        let len = self.len();
+    /// The whole text, line breaks as lone `\r` — all of it, or an error: never a shorter
+    /// text that a save would write over the file.
+    pub fn text(&self) -> Result<Vec<u16>, TextError> {
+        let len = self.len()?;
         let mut buf = vec![0u16; len + 1];
         let gt = GETTEXTEX {
             cb: (buf.len() * 2) as u32,
@@ -98,17 +158,30 @@ impl Editor {
             lpDefaultChar: PCSTR::null(),
             lpUsedDefChar: std::ptr::null_mut(),
         };
-        let n = send(self.0, EM_GETTEXTEX, &gt as *const _ as usize, buf.as_mut_ptr() as isize).max(0) as usize;
-        buf.truncate(n.min(len));
-        buf
+        let copied = send(self.0, EM_GETTEXTEX, &gt as *const _ as usize, buf.as_mut_ptr() as isize);
+        received_text(buf, len, copied)
     }
 
-    /// Replaces the whole text and clears the undo history.
-    pub fn set_text(&self, text: &str) {
-        let buf = wide(text);
+    /// Replaces the whole text and clears the undo history. `Err` when the editor did not
+    /// take all of it; what it then holds is unknown (none, part, or the previous text).
+    pub fn set_text(&self, text: &str) -> Result<(), TextError> {
+        self.set_units(&editor_units(text))
+    }
+
+    /// `set_text` for text already in the editor's form (as `text` returns it), to put
+    /// back what was there.
+    pub fn set_units(&self, units: &[u16]) -> Result<(), TextError> {
+        let mut buf = Vec::with_capacity(units.len() + 1);
+        buf.extend_from_slice(units);
+        buf.push(0);
         let st = SETTEXTEX { flags: ST_DEFAULT, codepage: CP_UTF16 };
-        send(self.0, EM_SETTEXTEX, &st as *const _ as usize, buf.as_ptr() as isize);
+        let set = send(self.0, EM_SETTEXTEX, &st as *const _ as usize, buf.as_ptr() as isize);
         self.set_selection(0, 0);
+        if set == 0 {
+            return Err(TextError::Refused("EM_SETTEXTEX"));
+        }
+        // A U+0000 in `units` would end the text there as far as RichEdit is concerned.
+        check_length(units.len(), self.len()?)
     }
 
     /// The whole text and the selection as (start, length) in UTF-16 units, the selection
@@ -116,12 +189,12 @@ impl Editor {
     /// selection alone: callers slice the text with it, and a selection measured against
     /// a separately taken length could overrun the text if the two ever disagreed —
     /// a panic inside a window procedure, which aborts the process.
-    pub fn text_and_selection(&self) -> (Vec<u16>, usize, usize) {
-        let text = self.text();
+    pub fn text_and_selection(&self) -> Result<(Vec<u16>, usize, usize), TextError> {
+        let text = self.text()?;
         let mut cr = CHARRANGE::default();
         send(self.0, EM_EXGETSEL, 0, &mut cr as *mut _ as isize);
         let (start, len) = clamp_selection(cr.cpMin, cr.cpMax, text.len());
-        (text, start, len)
+        Ok((text, start, len))
     }
 
     pub fn set_selection(&self, start: usize, len: usize) {
@@ -184,10 +257,23 @@ impl Editor {
         cf.Base.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR;
         cf.Base.yHeight = (size_px * 15.0).round() as i32;
         cf.Base.crTextColor = color;
-        let face: Vec<u16> = face.encode_utf16().take(31).collect();
-        cf.Base.szFaceName[..face.len()].copy_from_slice(&face);
-        send(self.0, EM_SETCHARFORMAT, SCF_DEFAULT as usize, &cf as *const _ as isize);
-        send(self.0, EM_SETCHARFORMAT, SCF_ALL as usize, &cf as *const _ as isize);
+        match face_name(face, cf.Base.szFaceName.len()) {
+            Some(units) => cf.Base.szFaceName[..units.len()].copy_from_slice(&units),
+            None => {
+                // A cut-down name names some other font or none, and RichEdit would quietly
+                // pick a substitute: keep the current face and say why.
+                crate::log::error(
+                    "set_font",
+                    format!("font name \"{face}\" does not fit LF_FACESIZE; keeping the current font"),
+                );
+                cf.Base.dwMask &= !CFM_FACE;
+            }
+        }
+        for (scope, what) in [(SCF_DEFAULT, "EM_SETCHARFORMAT(SCF_DEFAULT)"), (SCF_ALL, "EM_SETCHARFORMAT(SCF_ALL)")] {
+            if send(self.0, EM_SETCHARFORMAT, scope as usize, &cf as *const _ as isize) == 0 {
+                crate::log::error(what, "RichEdit refused the editor font");
+            }
+        }
     }
 
     pub fn set_background(&self, color: COLORREF) {
@@ -205,8 +291,11 @@ impl Editor {
     /// Inset the text from the control's edges by `padding` device pixels.
     pub fn set_padding(&self, padding: i32) {
         let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.0, &mut rc);
+        if let Err(e) = unsafe { GetClientRect(self.0, &mut rc) } {
+            // An all-zero rectangle would shrink the text area to a single pixel; the
+            // previous one is the better thing to keep.
+            crate::log::error("set_padding GetClientRect", &e);
+            return;
         }
         let inner = RECT {
             left: rc.left + padding,
@@ -234,7 +323,69 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_selection;
+    use super::{TextError, check_length, clamp_selection, editor_units, face_name, received_text, text_length};
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn text_goes_in_with_lone_cr_breaks() {
+        // RichEdit drops "\r\r\n" entirely; normalized first it is two breaks, as
+        // line_endings counts it.
+        assert_eq!(editor_units("a\r\r\nb"), w("a\r\rb"));
+        assert_eq!(editor_units("a\r\nb\nc\rd\n\re"), w("a\rb\rc\rd\r\re"));
+        assert_eq!(editor_units("😀\r\n"), w("😀\r"));
+        assert_eq!(editor_units(""), w(""));
+    }
+
+    #[test]
+    fn a_text_set_short_is_an_error() {
+        assert_eq!(check_length(5, 5), Ok(()));
+        assert_eq!(check_length(0, 0), Ok(()));
+        // "a\0b" stops at the NUL; a refused or partial set leaves less (or the old text).
+        assert_eq!(check_length(3, 1), Err(TextError::Length { expected: 3, actual: 1 }));
+        assert_eq!(check_length(3, 0), Err(TextError::Length { expected: 3, actual: 0 }));
+        assert_eq!(check_length(3, 7), Err(TextError::Length { expected: 3, actual: 7 }));
+    }
+
+    #[test]
+    fn a_failed_length_is_not_an_empty_text() {
+        assert_eq!(text_length(0), Ok(0));
+        assert_eq!(text_length(42), Ok(42));
+        // E_INVALIDARG and friends come back negative.
+        assert_eq!(text_length(-2_147_024_809), Err(TextError::Refused("EM_GETTEXTLENGTHEX")));
+        assert_eq!(text_length(-1), Err(TextError::Refused("EM_GETTEXTLENGTHEX")));
+    }
+
+    #[test]
+    fn a_text_received_short_is_an_error() {
+        let buf = vec![b'a' as u16, b'b' as u16, b'c' as u16, 0];
+        assert_eq!(received_text(buf.clone(), 3, 3), Ok(w("abc")));
+        // EM_GETTEXTEX answers 0 on failure: not an empty document.
+        assert_eq!(received_text(buf.clone(), 3, 0), Err(TextError::Length { expected: 3, actual: 0 }));
+        assert_eq!(received_text(buf.clone(), 3, 2), Err(TextError::Length { expected: 3, actual: 2 }));
+        assert_eq!(received_text(buf, 3, -1), Err(TextError::Length { expected: 3, actual: 0 }));
+        // An empty document copies nothing, and that is all of it.
+        assert_eq!(received_text(vec![0], 0, 0), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_face_name_is_used_whole_or_not_at_all() {
+        const FIELD: usize = 32; // LF_FACESIZE
+        assert_eq!(face_name("Consolas", FIELD), Some(w("Consolas")));
+        assert_eq!(face_name("", FIELD), Some(vec![]));
+        let longest = "x".repeat(31);
+        assert_eq!(face_name(&longest, FIELD), Some(w(&longest)));
+        assert_eq!(face_name(&"x".repeat(32), FIELD), None);
+        // 30 units, then a surrogate pair across the 31-unit limit: never half of it.
+        let split = format!("{}😀", "x".repeat(30));
+        assert_eq!(split.encode_utf16().count(), 32);
+        assert_eq!(face_name(&split, FIELD), None);
+        let fits = format!("{}😀", "x".repeat(29));
+        assert_eq!(face_name(&fits, FIELD), Some(w(&fits)));
+        assert_eq!(face_name("Cons\0olas", FIELD), None);
+    }
 
     #[test]
     fn selection_never_exceeds_text() {
