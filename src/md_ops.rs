@@ -300,57 +300,140 @@ pub fn code_block(text: &[u16], start: usize, len: usize) -> Edit {
     }
 }
 
-/// A list item's prefix: indentation, then `- [ ] ` / `- [x] `, `- ` or `N. `.
+/// The largest number an ordered list item can have: CommonMark allows 1 to 9 digits.
+const MAX_LIST_NUMBER: u32 = 999_999_999;
+
+/// What a list item starts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerKind {
+    /// `-`, `+` or `*`.
+    Bullet(u16),
+    /// 1 to 9 digits, then `delimiter` (`.` or `)`).
+    Ordered { number: u32, delimiter: u16 },
+}
+
+/// The start of a list item, as CommonMark reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListItemStart {
+    kind: MarkerKind,
+    /// The marker's own length (`-` is 1, `10)` is 3).
+    marker_len: usize,
+    /// How far from the marker's start the item's content begins. Past the end of the
+    /// line when the line ends right after the marker.
+    content: usize,
+}
+
+/// If `rest` (a line from its first non-space) starts a list item: the marker (`-`, `+`,
+/// `*`, or 1-9 digits and `.` or `)`), then 1 to 4 spaces before the content; just one
+/// when there are 5 or more (the content is indented code) or the line ends after the
+/// marker. The one place a list marker is read: Enter, Tab, the task toggle and the
+/// outline all go through it, so they agree on what a list item is.
+fn parse_list_item(rest: &[u16]) -> Option<ListItemStart> {
+    let (kind, marker_len) = match rest.first().and_then(|&c| char::from_u32(c.into())) {
+        Some('-' | '+' | '*') => (MarkerKind::Bullet(rest[0]), 1),
+        Some('0'..='9') => {
+            let digits = rest.iter().take(10).take_while(|&&c| (b'0' as u16..=b'9' as u16).contains(&c)).count();
+            let delimiter = *rest.get(digits).filter(|&&c| c == b'.' as u16 || c == b')' as u16)?;
+            if digits > 9 {
+                return None;
+            }
+            // At most 9 ASCII digits: always fits.
+            let number = rest[..digits].iter().fold(0u32, |n, &c| n * 10 + u32::from(c - b'0' as u16));
+            (MarkerKind::Ordered { number, delimiter }, digits + 1)
+        }
+        _ => return None,
+    };
+    let spaces = rest[marker_len..].iter().take(5).take_while(|&&c| c == b' ' as u16).count();
+    let content = match rest.get(marker_len) {
+        None => marker_len + 1,
+        Some(&c) if c == b' ' as u16 => {
+            marker_len + if spaces > 4 || marker_len + spaces == rest.len() { 1 } else { spaces }
+        }
+        Some(_) => return None,
+    };
+    Some(ListItemStart { kind, marker_len, content })
+}
+
+/// A list item's prefix as the editing commands see it: indentation, a marker
+/// ([`parse_list_item`]) followed by a space, and a task box (`[ ]`, `[x]`, `[X]`, then
+/// a space or the end of the line) if there is one.
 struct ListMarker {
     /// Leading spaces.
     indent: usize,
-    /// Indentation plus marker, up to where the item's content begins.
+    item: ListItemStart,
+    /// `Some(checked)` for a task item.
+    task: Option<bool>,
+    /// Indentation, marker and task box, up to where the item's text begins.
     len: usize,
-    /// The marker the next item of the same list gets (without the indentation).
-    next: String,
 }
 
+impl ListMarker {
+    /// The marker the next item of the same list gets (without the indentation): the
+    /// same bullet, or the next number, and an unchecked box for a task. `None` when the
+    /// next number would have too many digits to be a list item.
+    fn next(&self) -> Option<String> {
+        let mut next = match self.item.kind {
+            MarkerKind::Bullet(c) => format!("{} ", char::from_u32(c.into())?),
+            MarkerKind::Ordered { number, delimiter } => {
+                if number >= MAX_LIST_NUMBER {
+                    return None;
+                }
+                format!("{}{} ", number + 1, char::from_u32(delimiter.into())?)
+            }
+        };
+        if self.task.is_some() {
+            next.push_str("[ ] ");
+        }
+        Some(next)
+    }
+}
+
+/// The list item `line` starts, at any indentation; `None` for a line that is not one,
+/// including a marker with no space after it (`-` alone, `*a`) and a thematic break
+/// (`- - -`, `* * *`).
 fn list_marker(line: &[u16]) -> Option<ListMarker> {
     let indent = line.iter().take_while(|&&c| c == b' ' as u16).count();
     let rest = &line[indent..];
-    let (marker_len, next) = if let Some((_, len)) = task_state(rest) {
-        (len, "- [ ] ".to_string())
-    } else if rest.starts_with(&w("- ")) {
-        (2, "- ".to_string())
-    } else {
-        let (number, marker_len) = parse_numbered(rest)?;
-        (marker_len, format!("{}. ", number + 1))
-    };
-    Some(ListMarker { indent, len: indent + marker_len, next })
-}
-
-/// Length of `- [ ] `.
-const TASK_MARKER_LEN: usize = 6;
-
-/// `Some((checked, marker length))` when `rest` starts with a task marker (`- [ ] `,
-/// `- [x] `, `- [X] `), or is one without its trailing space (`- [ ]` ending the line —
-/// otherwise it would read as `- ` followed by text, and toggling would stack a second
-/// marker on it).
-fn task_state(rest: &[u16]) -> Option<(bool, usize)> {
-    if rest.len() < TASK_MARKER_LEN - 1 || !rest.starts_with(&w("- [")) || rest[4] != b']' as u16 {
+    let item = parse_list_item(rest)?;
+    if rest.get(item.marker_len) != Some(&(b' ' as u16))
+        || thematic_break_starts(line).is_some_and(|t| t.contains(&indent))
+    {
         return None;
     }
-    let len = match rest.get(5) {
-        None => TASK_MARKER_LEN - 1,
-        Some(&c) if c == b' ' as u16 => TASK_MARKER_LEN,
+    // A space follows the marker, so the content starts within the line.
+    let content = &rest[item.content..];
+    let task = task_box(content);
+    let len = indent + item.content + task.map_or(0, |(_, len)| len);
+    Some(ListMarker { indent, item, task: task.map(|(checked, _)| checked), len })
+}
+
+/// Length of `[ ] `.
+const TASK_BOX_LEN: usize = 4;
+
+/// `Some((checked, box length))` when `content` (a list item's text) starts with a task
+/// box (`[ ] `, `[x] `, `[X] `), or is one without its trailing space (`[ ]` ending the
+/// line — otherwise toggling would stack a second box on it).
+fn task_box(content: &[u16]) -> Option<(bool, usize)> {
+    if content.len() < TASK_BOX_LEN - 1 || content[0] != b'[' as u16 || content[2] != b']' as u16 {
+        return None;
+    }
+    let len = match content.get(3) {
+        None => TASK_BOX_LEN - 1,
+        Some(&c) if c == b' ' as u16 => TASK_BOX_LEN,
         Some(_) => return None,
     };
-    match char::from_u32(rest[3] as u32) {
+    match char::from_u32(content[1].into()) {
         Some(' ') => Some((false, len)),
         Some('x' | 'X') => Some((true, len)),
         _ => None,
     }
 }
 
-/// Task list: flips `- [ ] ` ↔ `- [x] ` on every line the selection touches; any other
-/// list marker becomes `- [ ] `, and a plain line gets one after its indentation. Blank
-/// lines inside a multi-line selection are left alone. A caret moves with its text; a
-/// selection becomes the whole lines afterwards.
+/// Task list: flips `[ ]` ↔ `[x]` on every line the selection touches, keeping the list
+/// marker; a bulleted item gets `[ ] ` after its bullet (another bullet character would
+/// start a new list), a numbered item becomes `- [ ] `, and a plain line gets `- [ ] `
+/// after its indentation. Blank lines inside a multi-line selection are left alone. A
+/// caret moves with its text; a selection becomes the whole lines afterwards.
 pub fn toggle_task(text: &[u16], start: usize, len: usize) -> Edit {
     let (block_start, block_end) = line_block(text, start, len, false);
     let mut out = Vec::new();
@@ -366,17 +449,27 @@ pub fn toggle_task(text: &[u16], start: usize, len: usize) -> Edit {
             out.extend_from_slice(line);
             continue;
         }
-        let (old_marker, new_marker) = match task_state(rest) {
-            Some((checked, len)) => (len, if checked { "- [ ] " } else { "- [x] " }),
-            None => (list_marker(line).map_or(0, |m| m.len - indent), "- [ ] "),
+        // The old marker's length past the indentation, and what replaces it.
+        let (old_marker, new_marker) = match list_marker(line) {
+            Some(m) => {
+                let bullet = &rest[..m.item.content];
+                let new = match (m.task, m.item.kind) {
+                    (Some(checked), _) => concat(&[bullet, &w(if checked { "[ ] " } else { "[x] " })]),
+                    (None, MarkerKind::Bullet(_)) => concat(&[bullet, &w("[ ] ")]),
+                    (None, MarkerKind::Ordered { .. }) => w("- [ ] "),
+                };
+                (m.len - indent, new)
+            }
+            None => (0, w("- [ ] ")),
         };
         out.extend_from_slice(&line[..indent]);
-        out.extend(w(new_marker));
+        out.extend_from_slice(&new_marker);
         out.extend_from_slice(&rest[old_marker..]);
         if len == 0 {
             let content = indent + old_marker;
             let offset = start - i;
-            caret = i + if offset < content { indent + TASK_MARKER_LEN } else { offset - old_marker + TASK_MARKER_LEN };
+            let new_len = new_marker.len();
+            caret = i + if offset < content { indent + new_len } else { offset - old_marker + new_len };
         }
     }
     let (sel_start, sel_len) = if len == 0 { (caret, 0) } else { (block_start, out.len()) };
@@ -461,32 +554,6 @@ fn thematic_break_starts(line: &[u16]) -> Option<std::ops::RangeInclusive<usize>
     Some(start..=third?)
 }
 
-/// If `rest` (a line from its first non-space) starts a list item, how far from its
-/// start the item's content begins: the marker (`-`, `+`, `*`, or 1-9 digits and `.` or
-/// `)`), then 1 to 4 spaces; just one when there are 5 or more (the content is indented
-/// code) or the line ends after the marker.
-fn list_item_content(rest: &[u16]) -> Option<usize> {
-    let marker = match rest.first().and_then(|&c| char::from_u32(c.into())) {
-        Some('-' | '+' | '*') => 1,
-        Some('0'..='9') => {
-            let digits = rest.iter().take(10).take_while(|&&c| (b'0' as u16..=b'9' as u16).contains(&c)).count();
-            if digits > 9 || !matches!(rest.get(digits), Some(&c) if c == b'.' as u16 || c == b')' as u16) {
-                return None;
-            }
-            digits + 1
-        }
-        _ => return None,
-    };
-    let spaces = rest[marker..].iter().take(5).take_while(|&&c| c == b' ' as u16).count();
-    match rest.get(marker) {
-        None => Some(marker + 1),
-        Some(&c) if c == b' ' as u16 => {
-            Some(marker + if spaces > 4 || marker + spaces == rest.len() { 1 } else { spaces })
-        }
-        Some(_) => None,
-    }
-}
-
 /// The ATX headings (`#`..`######`) in `text`, in order, leaving out lines inside fenced
 /// code blocks (``` or ~~~) and HTML blocks of type 1 (`<pre>` .. `</pre>` and the like),
 /// where a `#` is code or raw HTML rather than a heading.
@@ -557,9 +624,9 @@ fn scan_line(
         let rest = &from[indent..];
         if open.is_none()
             && !thematic.as_ref().is_some_and(|t| t.contains(&(col + indent)))
-            && let Some(content) = list_item_content(rest)
+            && let Some(item) = parse_list_item(rest)
         {
-            col += indent + content;
+            col += indent + item.content;
             items.push(col);
             continue;
         }
@@ -637,10 +704,12 @@ pub fn outline_entries(headings: &[Heading], max: usize) -> Vec<OutlineEntry> {
     out
 }
 
-/// Enter at the end of a list line (`- `, `N. `, `- [ ] `, at any indentation) continues
-/// the list at the same indentation (numbers count up, tasks start unchecked); Enter on a
-/// line holding only the marker leaves the list. `None` means "not a list situation —
-/// let Enter do its normal thing".
+/// Enter at the end of a list line (`- `, `+ `, `* `, `N. `, `N) `, with or without a
+/// task box, at any indentation) continues the list at the same indentation with the
+/// same bullet or delimiter (numbers count up, tasks start unchecked); Enter on a line
+/// holding only the marker leaves the list. `None` means "not a list situation — let
+/// Enter do its normal thing", which includes an item numbered 999999999, as the next
+/// number would be too long to be a list item.
 pub fn on_enter(text: &[u16], caret: usize, sel_len: usize) -> Option<Edit> {
     if sel_len > 0 {
         return None;
@@ -659,19 +728,9 @@ pub fn on_enter(text: &[u16], caret: usize, sel_len: usize) -> Option<Edit> {
         return Some(Edit { start: line_start, end: line_end, text: w("\r"), sel_start: line_start + 1, sel_len: 0 });
     }
 
-    let insert = concat(&[&w("\r"), &w(&" ".repeat(marker.indent)), &w(&marker.next)]);
+    let insert = concat(&[&w("\r"), &w(&" ".repeat(marker.indent)), &w(&marker.next()?)]);
     let caret_after = caret + insert.len();
     Some(Edit { start: caret, end: caret, text: insert, sel_start: caret_after, sel_len: 0 })
-}
-
-/// `N. ` at the start of `line` → (N, marker length).
-fn parse_numbered(line: &[u16]) -> Option<(i32, usize)> {
-    let digits = line.iter().take_while(|&&c| (b'0' as u16..=b'9' as u16).contains(&c)).count();
-    if digits == 0 || line.get(digits) != Some(&(b'.' as u16)) || line.get(digits + 1) != Some(&(b' ' as u16)) {
-        return None;
-    }
-    let number: i32 = String::from_utf16_lossy(&line[..digits]).parse().ok()?;
-    (number != i32::MAX).then_some((number, digits + 2))
 }
 
 #[cfg(test)]
@@ -1059,6 +1118,75 @@ mod tests {
         let t = "- [ ] ";
         let e = on_enter(&w(t), 6, 0).unwrap();
         assert_eq!(apply(t, &e).0, "\r");
+    }
+
+    #[test]
+    fn enter_continues_every_list_marker_the_preview_reads() {
+        for (t, after) in [
+            ("* a", "* a\r* "),
+            ("+ a", "+ a\r+ "),
+            ("1) a", "1) a\r2) "),
+            ("  * [x] a", "  * [x] a\r  * [ ] "),
+            ("3. [ ] a", "3. [ ] a\r4. [ ] "),
+        ] {
+            let len = t.encode_utf16().count();
+            let e = on_enter(&w(t), len, 0).unwrap_or_else(|| panic!("{t:?} did not continue"));
+            assert_eq!(apply(t, &e).0, after);
+            assert_eq!(e.sel_start, after.encode_utf16().count());
+        }
+        // Marker-only lines leave the list.
+        assert_eq!(apply("x\r* ", &on_enter(&w("x\r* "), 4, 0).unwrap()).0, "x\r\r");
+        assert_eq!(apply("1) ", &on_enter(&w("1) "), 3, 0).unwrap()).0, "\r");
+    }
+
+    #[test]
+    fn enter_leaves_alone_what_the_preview_does_not_read_as_a_list_item() {
+        // Ten digits are not a list item; nor would the item after 999999999 be one.
+        assert_eq!(on_enter(&w("1234567890. a"), 13, 0), None);
+        assert_eq!(on_enter(&w("999999999. a"), 12, 0), None);
+        let e = on_enter(&w("999999998. a"), 12, 0).unwrap();
+        assert_eq!(apply("999999998. a", &e).0, "999999998. a\r999999999. ");
+        // Thematic breaks.
+        assert_eq!(on_enter(&w("- - -"), 5, 0), None);
+        assert_eq!(on_enter(&w("* * *"), 5, 0), None);
+        // A marker without a space after it.
+        assert_eq!(on_enter(&w("*a"), 2, 0), None);
+    }
+
+    #[test]
+    fn tab_indents_every_list_marker_the_preview_reads() {
+        for t in ["+ a", "* a", "1) a", "+ [ ] a"] {
+            let e = indent_lines(&w(t), 1, 0, false).unwrap_or_else(|| panic!("{t:?} was not indented"));
+            assert_eq!(apply(t, &e).0, format!("    {t}"));
+            assert_eq!(e.sel_start, 5);
+            let indented = format!("    {t}");
+            let e = indent_lines(&w(&indented), 5, 0, true).unwrap();
+            assert_eq!(apply(&indented, &e).0, t);
+        }
+        assert_eq!(indent_lines(&w("1234567890. a"), 0, 0, false), None);
+        assert_eq!(indent_lines(&w("* * *"), 0, 0, false), None);
+    }
+
+    #[test]
+    fn task_toggle_keeps_the_bullet_and_reads_every_marker() {
+        // A bullet keeps its character (another one would start a new list).
+        let t = "* a";
+        let e = toggle_task(&w(t), 3, 0);
+        assert_eq!(apply(t, &e).0, "* [ ] a");
+        assert_eq!(e.sel_start, 7);
+        assert_eq!(apply("  + a", &toggle_task(&w("  + a"), 0, 0)).0, "  + [ ] a");
+        // Tasks under any marker flip in place.
+        assert_eq!(apply("* [ ] a", &toggle_task(&w("* [ ] a"), 7, 0)).0, "* [x] a");
+        assert_eq!(apply("+ [X] a", &toggle_task(&w("+ [X] a"), 7, 0)).0, "+ [ ] a");
+        let t = "12) [x] a";
+        let e = toggle_task(&w(t), 9, 0);
+        assert_eq!(apply(t, &e).0, "12) [ ] a");
+        assert_eq!(e.sel_start, 9);
+        // A numbered item becomes a bulleted task, as `N. ` always has.
+        assert_eq!(apply("1) a", &toggle_task(&w("1) a"), 4, 0)).0, "- [ ] a");
+        // Not list items: a plain line gets the marker in front.
+        assert_eq!(apply("* * *", &toggle_task(&w("* * *"), 0, 0)).0, "- [ ] * * *");
+        assert_eq!(apply("1234567890. a", &toggle_task(&w("1234567890. a"), 0, 0)).0, "- [ ] 1234567890. a");
     }
 
     #[test]
