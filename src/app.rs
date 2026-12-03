@@ -2745,13 +2745,39 @@ mod tests {
     /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
     /// count across all of them, so moving code into a child module cannot hide it.
     fn all_sources() -> String {
-        [
-            include_str!("app.rs"),
-            include_str!("app/find.rs"),
-            include_str!("app/recent.rs"),
-            include_str!("app/disk_check.rs"),
-        ]
-        .concat()
+        std::iter::once(include_str!("app.rs")).chain(CHILD_SOURCES.iter().map(|&(_, source)| source)).collect()
+    }
+
+    /// Every `.rs` file under `src/app/` (path relative to it, `/`-separated) and its text.
+    /// `every_child_module_file_is_in_the_source_checks` fails when a file is missing here.
+    const CHILD_SOURCES: &[(&str, &str)] = &[
+        ("find.rs", include_str!("app/find.rs")),
+        ("recent.rs", include_str!("app/recent.rs")),
+        ("disk_check.rs", include_str!("app/disk_check.rs")),
+    ];
+
+    /// A file added under `src/app/` but not to `CHILD_SOURCES` would go uncounted by the
+    /// source checks, and they would pass without a word.
+    #[test]
+    fn every_child_module_file_is_in_the_source_checks() {
+        fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("read src/app") {
+                let entry = entry.expect("read src/app entry");
+                let name = entry.file_name().into_string().expect("UTF-8 file name");
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, &format!("{prefix}{name}/"), out);
+                } else if name.ends_with(".rs") {
+                    out.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+        let mut on_disk = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("app"), "", &mut on_disk);
+        on_disk.sort();
+        let mut listed: Vec<String> = CHILD_SOURCES.iter().map(|&(name, _)| name.to_string()).collect();
+        listed.sort();
+        assert_eq!(on_disk, listed, "add every file under src/app/ to CHILD_SOURCES");
     }
 
     /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
