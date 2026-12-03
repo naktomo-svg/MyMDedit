@@ -15,7 +15,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HRESULT, PCWSTR, w};
+use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 use crate::dialogs::{
     CustomColors, choose_color, custom_color_slots, custom_colors_to_save, format_hex_color, parse_hex_color,
@@ -24,7 +24,7 @@ use crate::log;
 use crate::settings::{AppSettings, Theme, limits};
 use crate::theme::{Palette, fill, set_control_theme};
 use crate::win::{
-    DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, pcwstr, scale, send, wide, window_text,
+    DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, scale, send, wide, window_text,
 };
 
 /// The crate defines this only under `Win32_System_SystemServices`, a feature enabled for
@@ -363,12 +363,12 @@ pub fn show(
     let placed: RefCell<Vec<Placed>> = RefCell::new(Vec::new());
     let make =
         |class: PCWSTR, text: &str, style: u32, ex: u32, id: i32, x: i32, y: i32, cx: i32, cy: i32, f: HFONT| -> HWND {
-            let text = wide(text);
+            let text = HSTRING::from(text);
             unsafe {
                 let created = CreateWindowExW(
                     WINDOW_EX_STYLE(ex),
                     class,
-                    pcwstr(&text),
+                    &text,
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
                     s(x),
                     s(y),

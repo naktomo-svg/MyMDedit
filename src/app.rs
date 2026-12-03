@@ -35,7 +35,7 @@ use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, HDROP, RemoveWindowSubclass, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::dialogs::{self, DiscardChoice, ProjectPage};
 use crate::document::{self, DiskChange, DocumentFormat, FileStamp, OpenedDocument, ReadError};
@@ -52,7 +52,7 @@ use crate::settings_dialog;
 use crate::theme::{self, Palette, fill};
 use crate::win::{
     self, WM_APP_CHECK_DISK, WM_APP_DISK_CHECKED, WM_APP_FOLDER_PROBED, WM_APP_OPEN_DROPPED, WM_APP_PREVIEW_CLOSE,
-    WM_APP_PREVIEW_FAILED, WM_APP_RENDER, group_thousands, hiword, loword, pcwstr, scale, send, wide,
+    WM_APP_PREVIEW_FAILED, WM_APP_RENDER, group_thousands, hiword, loword, scale, send, wide,
 };
 
 const SAMPLE_CONTENT: &str = "# Hello, Markdown!\n\nここに Markdown を入力すると、右側にプレビューが表示されます。\n\n- リスト項目 1\n- リスト項目 2\n\n```csharp\nConsole.WriteLine(\"Hello, world!\");\n```";
@@ -916,8 +916,8 @@ fn is_dark(theme: Theme) -> bool {
     }
 }
 
-fn menu_label(text: &str) -> Vec<u16> {
-    wide(text)
+fn menu_label(text: &str) -> HSTRING {
+    HSTRING::from(text)
 }
 
 impl App {
@@ -973,11 +973,11 @@ impl App {
             }
 
             let menu = self.build_menu()?;
-            let title = wide(UNTITLED);
+            let title = HSTRING::from(UNTITLED);
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
-                pcwstr(&title),
+                &title,
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -1023,12 +1023,12 @@ impl App {
                 *slot = self.create_owner_draw_button(hwnd, b.id)?;
                 // The window text is never drawn (owner-draw) but is the button's
                 // accessible name for screen readers and UI automation.
-                let name = wide(b.tip);
-                let _ = SetWindowTextW(*slot, pcwstr(&name));
+                let name = HSTRING::from(b.tip);
+                let _ = SetWindowTextW(*slot, &name);
             }
             let error_close = self.create_owner_draw_button(hwnd, ID_ERROR_CLOSE)?;
-            let close_name = wide("閉じる");
-            let _ = SetWindowTextW(error_close, pcwstr(&close_name));
+            let close_name = HSTRING::from("閉じる");
+            let _ = SetWindowTextW(error_close, &close_name);
             let _ = ShowWindow(error_close, SW_HIDE);
 
             let tooltip = CreateWindowExW(
@@ -1136,14 +1136,14 @@ impl App {
                     None => text.to_string(),
                 };
                 let t = menu_label(&label);
-                log::if_err("AppendMenuW", AppendMenuW(menu, MF_STRING, id as usize, pcwstr(&t)));
+                log::if_err("AppendMenuW", AppendMenuW(menu, MF_STRING, id as usize, &t));
             };
             let sep = |menu: HMENU| {
                 log::if_err("AppendMenuW separator", AppendMenuW(menu, MF_SEPARATOR, 0, None));
             };
             let popup = |title: &str, sub: HMENU| {
                 let t = menu_label(title);
-                log::if_err("AppendMenuW popup", AppendMenuW(bar, MF_POPUP, sub.0 as usize, pcwstr(&t)));
+                log::if_err("AppendMenuW popup", AppendMenuW(bar, MF_POPUP, sub.0 as usize, &t));
             };
 
             let file = CreatePopupMenu()?;
@@ -1496,9 +1496,9 @@ impl App {
             let st = self.state.borrow();
             if st.doc.dirty() { format!("{} *", st.doc.name()) } else { st.doc.name().to_owned() }
         };
-        let t = wide(&title);
+        let t = HSTRING::from(&title);
         unsafe {
-            let _ = SetWindowTextW(self.hwnd(), pcwstr(&t));
+            let _ = SetWindowTextW(self.hwnd(), &t);
         }
     }
 
@@ -2352,9 +2352,9 @@ impl App {
         if self.close_confirmed.get() || !self.state.borrow().doc.dirty() {
             return true;
         }
-        let reason = wide("保存されていない変更があります");
+        let reason = HSTRING::from("保存されていない変更があります");
         unsafe {
-            let _ = ShutdownBlockReasonCreate(self.hwnd(), pcwstr(&reason))
+            let _ = ShutdownBlockReasonCreate(self.hwnd(), &reason)
                 .inspect_err(|e| log::error("ShutdownBlockReasonCreate", e));
         }
         // Another modal dialog is already up: don't stack a prompt on it. The block
@@ -2514,8 +2514,8 @@ impl App {
             }
         };
         for (flags, id, label) in items {
-            let t = wide(label);
-            log::if_err("AppendMenuW", unsafe { AppendMenuW(menu, flags, id, pcwstr(&t)) });
+            let t = HSTRING::from(label);
+            log::if_err("AppendMenuW", unsafe { AppendMenuW(menu, flags, id, &t) });
         }
         Some(menu)
     }

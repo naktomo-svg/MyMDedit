@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_CONTROLPARENT,
     WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
-use windows::core::PCWSTR;
+use windows::core::{HSTRING, PCWSTR};
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -129,22 +129,16 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// A pointer to `buf` for a Win32 call: `buf` must end in a NUL (as `wide` makes it) and
-/// outlive the call. The pointer carries no lifetime, so keep the buffer in a named
-/// variable: `let p = pcwstr(&wide(s));` dangles as soon as that statement ends (the
-/// temporary buffer is dropped there). Inside the call itself — `Api(pcwstr(&wide(s)))` —
-/// the temporary lives to the end of the statement and is safe, but a named buffer keeps
-/// the code from turning into the first form in a later edit.
-pub fn pcwstr(buf: &[u16]) -> PCWSTR {
-    debug_assert_eq!(buf.last(), Some(&0), "pcwstr needs a NUL-terminated buffer");
-    PCWSTR(buf.as_ptr())
-}
+// A string parameter (`P: Param<PCWSTR>`) is passed as `&HSTRING`, never as a `PCWSTR`
+// built by hand: the borrow keeps the string alive for the call, and HSTRING always ends
+// in a NUL (an empty one too). `wide` and `as_ptr()` are only for what takes a raw pointer
+// (a struct field, an LPARAM), with the buffer in a named variable that outlives its use.
 
 /// A message box titled "MyMDedit". MessageBoxW answers 0 when it cannot show the box
 /// (out of resources, owner gone), and the user then never saw `text`: that is recorded.
 pub fn message_box(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let (text, caption) = (wide(text), wide("MyMDedit"));
-    let answer = unsafe { MessageBoxW(owner, pcwstr(&text), pcwstr(&caption), style) };
+    let (text, caption) = (HSTRING::from(text), HSTRING::from("MyMDedit"));
+    let answer = unsafe { MessageBoxW(owner, &text, &caption, style) };
     if answer.0 == 0 {
         crate::log::error("MessageBoxW", windows::core::Error::from_thread());
     }
@@ -297,7 +291,7 @@ pub fn menu_font(dpi: u32) -> HFONT {
 /// A font of `face` whose em height is `px` device pixels.
 pub fn font(face: &str, px: i32, bold: bool) -> HFONT {
     let what = format!("{face} {px}px");
-    let face = wide(face);
+    let face = HSTRING::from(face);
     let f = unsafe {
         CreateFontW(
             -px,
@@ -313,7 +307,7 @@ pub fn font(face: &str, px: i32, bold: bool) -> HFONT {
             Default::default(),
             CLEARTYPE_QUALITY,
             0,
-            pcwstr(&face),
+            &face,
         )
     };
     checked(f, &what)
@@ -480,10 +474,19 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "NUL-terminated")]
-    fn pcwstr_refuses_a_buffer_without_its_nul() {
-        let units: Vec<u16> = "abc".encode_utf16().collect();
-        super::pcwstr(&units);
+    fn an_hstring_parameter_reads_as_the_old_nul_terminated_buffer_did() {
+        use windows::core::{HSTRING, PCWSTR};
+        // What `impl Param<PCWSTR> for &HSTRING` hands the API: `PCWSTR(h.as_ptr())`.
+        let read = |s: &str| {
+            let h = HSTRING::from(s);
+            unsafe { PCWSTR(h.as_ptr()).to_string() }.unwrap()
+        };
+        assert_eq!(read("保存されていない変更があります"), "保存されていない変更があります");
+        assert_eq!(read(""), "", "an empty string still points at a NUL");
+        // Cut at an inner NUL, as the `wide` buffer it replaces was.
+        assert_eq!(read("a\0b"), "a");
+        let old = super::wide("a\0b");
+        assert_eq!(unsafe { PCWSTR(old.as_ptr()).to_string() }.unwrap(), "a");
     }
 
     #[test]
