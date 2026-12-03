@@ -130,8 +130,11 @@ pub const CONTAINS_NUL_MESSAGE: &str = "このファイルには NUL 文字が�
 /// undecodable input is what destroys non-UTF-8 files, because saving then writes the
 /// replacement characters over the original bytes irreversibly. Refusing to open
 /// leaves the file untouched.
-pub fn decode(bytes: &[u8]) -> Result<(String, DocumentFormat), ReadError> {
-    let (charset, has_bom) = match detect_bom(bytes) {
+///
+/// Takes the buffer by value so UTF-8 — nearly every file — becomes the String in place:
+/// at `MAX_DOCUMENT_BYTES`, a copy would hold the file in memory twice.
+pub fn decode(mut bytes: Vec<u8>) -> Result<(String, DocumentFormat), ReadError> {
+    let (charset, has_bom) = match detect_bom(&bytes) {
         Some(c) => (c, true),
         None => (Charset::Utf8, false),
     };
@@ -140,7 +143,10 @@ pub fn decode(bytes: &[u8]) -> Result<(String, DocumentFormat), ReadError> {
 
     let invalid = || ReadError::InvalidEncoding(charset);
     let text = match charset {
-        Charset::Utf8 => String::from_utf8(body.to_vec()).map_err(|_| invalid())?,
+        Charset::Utf8 => {
+            bytes.drain(..format.bom_len());
+            String::from_utf8(bytes).map_err(|_| invalid())?
+        }
         Charset::Utf16Le | Charset::Utf16Be => {
             let (chunks, rest) = body.as_chunks::<2>();
             if !rest.is_empty() {
@@ -300,7 +306,7 @@ pub fn read(path: &Path) -> Result<OpenedDocument, ReadError> {
     // off for this document until its first save: worth a trace.
     let stamp = stamp(path).inspect_err(|e| log::error("read stamp", e)).ok();
     let bytes = read_at_most(path, MAX_DOCUMENT_BYTES).map_err(ReadError::Io)?;
-    let (content, format) = decode(&bytes).inspect_err(|e| {
+    let (content, format) = decode(bytes).inspect_err(|e| {
         if !matches!(e, ReadError::Io(_)) {
             log::error(&format!("read({})", path.display()), e);
         }
@@ -469,10 +475,22 @@ mod tests {
     #[test]
     fn utf8_bom_round_trips() {
         let bytes = b"\xEF\xBB\xBF# hi\r\nthere".to_vec();
-        let (text, fmt) = decode(&bytes).unwrap();
+        let (text, fmt) = decode(bytes.clone()).unwrap();
         assert_eq!(text, "# hi\r\nthere");
         assert_eq!(fmt, DocumentFormat { charset: Charset::Utf8, has_bom: true, line_ending: LineEnding::Crlf });
         assert_eq!(encode(&text, &fmt), bytes);
+    }
+
+    /// UTF-8 is decoded in the buffer it was read into: a copy would hold a file at the
+    /// size limit in memory twice.
+    #[test]
+    fn utf8_is_decoded_without_a_copy() {
+        for bytes in [b"# hi".to_vec(), b"\xEF\xBB\xBF# hi".to_vec()] {
+            let buffer = bytes.as_ptr();
+            let (text, _) = decode(bytes).unwrap();
+            assert_eq!(text, "# hi");
+            assert_eq!(text.as_ptr(), buffer);
+        }
     }
 
     #[test]
@@ -481,7 +499,7 @@ mod tests {
             let fmt = DocumentFormat { charset, has_bom: true, line_ending: LineEnding::Lf };
             let bytes = encode("日本語\n😀", &fmt);
             assert_eq!(detect_bom(&bytes), Some(charset));
-            let (text, back) = decode(&bytes).unwrap();
+            let (text, back) = decode(bytes.clone()).unwrap();
             assert_eq!(text, "日本語\n😀");
             assert_eq!(back, fmt);
         }
@@ -604,23 +622,23 @@ mod tests {
     #[test]
     fn rejects_text_containing_nul() {
         // BOM-less UTF-16LE "ab": valid UTF-8 byte-wise, but the editor would cut it at the NUL.
-        assert!(decode(b"a\0b\0").is_err());
-        assert!(decode(b"x\0y").is_err());
+        assert!(decode(b"a\0b\0".to_vec()).is_err());
+        assert!(decode(b"x\0y".to_vec()).is_err());
     }
 
     #[test]
     fn rejects_shift_jis() {
         // "日本" in Shift-JIS
-        assert!(matches!(decode(&[0x93, 0xFA, 0x96, 0x7B]), Err(ReadError::InvalidEncoding(_))));
+        assert!(matches!(decode(vec![0x93, 0xFA, 0x96, 0x7B]), Err(ReadError::InvalidEncoding(_))));
     }
 
     #[test]
     fn encoding_errors_name_the_charset() {
         let bad_utf16 = [0xFF, 0xFE, 0x00, 0xD8]; // BOM + lone high surrogate
-        let e = decode(&bad_utf16).unwrap_err();
+        let e = decode(bad_utf16.to_vec()).unwrap_err();
         assert!(matches!(e, ReadError::InvalidEncoding(Charset::Utf16Le)));
         assert!(e.to_string().contains("UTF-16"));
-        assert!(decode(&[0x93, 0xFA]).unwrap_err().to_string().contains("UTF-8"));
+        assert!(decode(vec![0x93, 0xFA]).unwrap_err().to_string().contains("UTF-8"));
     }
 
     #[test]
