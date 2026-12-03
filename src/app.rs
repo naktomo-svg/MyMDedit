@@ -850,6 +850,11 @@ fn push_banner_message(messages: &mut Vec<String>, message: &str) {
     }
 }
 
+/// The banner for a failed read: `message` (which names the file) and then the cause.
+fn file_error_message(message: &str, e: &ReadError) -> String {
+    format!("{message} ({e})")
+}
+
 fn is_dark(theme: Theme) -> bool {
     match theme {
         Theme::System => theme::system_prefers_dark(),
@@ -1450,12 +1455,15 @@ impl App {
         self.layout();
     }
 
+    /// `message` names the file (`read_and_apply` builds it); the cause follows it. An
+    /// encoding error's text is written for the user but does not say which file it is
+    /// about — a file opened from the command line or a drop shows it over the sample.
     fn report_file_error(&self, context: &str, message: &str, e: &ReadError) {
-        match e {
-            // Already written for the user.
-            ReadError::InvalidEncoding(_) | ReadError::ContainsNul => self.report_error(context, &e.to_string(), None),
-            ReadError::Io(io) => self.report_error(context, &format!("{message} ({io})"), Some(io)),
-        }
+        let cause: Option<&dyn std::fmt::Display> = match e {
+            ReadError::Io(io) => Some(io),
+            ReadError::InvalidEncoding(_) | ReadError::ContainsNul => None,
+        };
+        self.report_error(context, &file_error_message(message, e), cause);
     }
 
     fn dismiss_error(&self) {
@@ -1957,7 +1965,7 @@ impl App {
             return;
         }
         match dialogs::open_file(self.hwnd(), Some(Path::new(&folder))) {
-            Ok(Some(path)) => self.read_and_apply(&path, "OpenFromFolder", "ファイルを開けませんでした。"),
+            Ok(Some(path)) => self.read_and_apply(&path, "OpenFromFolder", "ファイルを開けませんでした"),
             Ok(None) => {}
             Err(e) => self.report_error(
                 "OpenFromFolder",
@@ -2010,7 +2018,7 @@ impl App {
             return;
         }
         match dialogs::open_file(self.hwnd(), None) {
-            Ok(Some(path)) => self.read_and_apply(&path, "Open", "ファイルを開けませんでした。"),
+            Ok(Some(path)) => self.read_and_apply(&path, "Open", "ファイルを開けませんでした"),
             Ok(None) => {}
             Err(e) => self.report_error("Open", &format!("ファイルを開けませんでした。 ({})", e.message()), Some(&e)),
         }
@@ -2020,7 +2028,7 @@ impl App {
         if !self.confirm_discard(false) {
             return;
         }
-        self.read_and_apply(path, "OpenFile", &format!("ファイルを開けませんでした: {}", path.display()));
+        self.read_and_apply(path, "OpenFile", "ファイルを開けませんでした");
     }
 
     /// A file dropped on the window. Opened later, from `WM_APP_OPEN_DROPPED`: an editor
@@ -2061,11 +2069,14 @@ impl App {
         self.deliver_deferred();
     }
 
-    /// On failure the current document is deliberately left untouched.
-    fn read_and_apply(&self, path: &Path, context: &str, message: &str) {
+    /// On failure the current document is deliberately left untouched. `what` is the
+    /// failure without the file (「ファイルを開けませんでした」); the message adds the path,
+    /// so every way in names the file it is about.
+    fn read_and_apply(&self, path: &Path, context: &str, what: &str) {
+        let message = format!("{what}: {}", path.display());
         match document::read(path) {
-            Ok(doc) => self.apply_opened(doc, context, message),
-            Err(e) => self.report_file_error(context, message, &e),
+            Ok(doc) => self.apply_opened(doc, context, &message),
+            Err(e) => self.report_file_error(context, &message, &e),
         }
     }
 
@@ -2243,7 +2254,7 @@ impl App {
                     false
                 });
                 if reload {
-                    self.read_and_apply(&path, "Reload", &format!("ファイルを読み込み直せませんでした: {}", path.display()));
+                    self.read_and_apply(&path, "Reload", "ファイルを読み込み直せませんでした");
                 }
             }
         }
@@ -3166,6 +3177,18 @@ mod tests {
         assert_eq!(key_text(VK_F3.0, true, false), None);
         assert_eq!(key_text(VK_OEM_COMMA.0, true, false), None);
         assert_eq!(key_text(b'S' as u16, true, true).as_deref(), Some("Ctrl+Shift+S"));
+    }
+
+    /// B2-9: an encoding error names the file too, not only what went wrong with it.
+    #[test]
+    fn a_file_error_names_the_file() {
+        use crate::document::ReadError;
+        let message = r"ファイルを開けませんでした: C:\d\sjis.md";
+        for e in [ReadError::ContainsNul, ReadError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))] {
+            let banner = super::file_error_message(message, &e);
+            assert!(banner.starts_with(message), "{banner}");
+            assert!(banner.contains(&e.to_string()), "{banner}");
+        }
     }
 
     /// B2-6: the dialog promises 1 or more, but that promise lives in another module; a 0
