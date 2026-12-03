@@ -90,14 +90,33 @@ impl Drop for DlgState {
     }
 }
 
-/// Deletes the dialog's fonts on every exit path, including the early `?` returns.
+/// The dialog's regular and bold fonts at one DPI. Deleted on every exit path, including
+/// the early `?` returns, and when a DPI change replaces them.
 struct Fonts(HFONT, HFONT);
+
+impl Fonts {
+    fn at(dpi: u32) -> Self {
+        Fonts(message_font(dpi, false), message_font(dpi, true))
+    }
+}
 
 impl Drop for Fonts {
     fn drop(&mut self) {
         crate::win::delete_font(self.0);
         crate::win::delete_font(self.1);
     }
+}
+
+/// Where a control goes, in DIPs, so that it can be placed again at another DPI.
+#[derive(Clone, Copy)]
+struct Placed {
+    hwnd: HWND,
+    /// x, y, width, height.
+    rect: (i32, i32, i32, i32),
+    bold: bool,
+    /// For an up-down control: the edit it sits beside, which places it (and narrows the
+    /// edit) when attached; `rect` is unused.
+    buddy: Option<HWND>,
 }
 
 struct DlgState {
@@ -109,6 +128,53 @@ struct DlgState {
     on_custom_colors: Box<dyn Fn(Vec<String>)>,
     bg_brush: HBRUSH,
     field_brush: HBRUSH,
+    /// Every control, in creation order (a buddy edit before its up-down).
+    layout: RefCell<Vec<Placed>>,
+    /// The client area's size in DIPs.
+    client: Cell<(i32, i32)>,
+    /// The fonts the controls use now; `None` until the dialog is built.
+    fonts: RefCell<Option<Fonts>>,
+}
+
+/// Moves and resizes every control for `dpi` and gives it `fonts`: what `WM_DPICHANGED`
+/// does, as the controls of a hand-built window are not scaled by the system. Called with
+/// no borrow of the state held.
+fn place(controls: &[Placed], dpi: u32, fonts: &Fonts) {
+    let s = |v: i32| scale(v, dpi);
+    let font = |p: &Placed| if p.bold { fonts.1 } else { fonts.0 };
+    for p in controls.iter().filter(|p| p.buddy.is_none()) {
+        let (x, y, cx, cy) = p.rect;
+        unsafe {
+            log::if_err(
+                "SettingsDialog place",
+                SetWindowPos(p.hwnd, None, s(x), s(y), s(cx), s(cy), SWP_NOZORDER | SWP_NOACTIVATE),
+            );
+        }
+        send(p.hwnd, WM_SETFONT, font(p).0 as usize, 1);
+    }
+    for p in controls {
+        if let Some(buddy) = p.buddy {
+            send(p.hwnd, WM_SETFONT, font(p).0 as usize, 1);
+            // Attaching again puts the up-down beside the moved edit and narrows the edit
+            // to make room; UDS_SETBUDDYINT also rewrites the edit's text as an integer on
+            // attach, so the text (perhaps a fractional size, perhaps mid-edit) is put back.
+            let text = wide(&window_text(buddy));
+            send(p.hwnd, UDM_SETBUDDY, buddy.0 as usize, 0);
+            send(buddy, WM_SETTEXT, 0, text.as_ptr() as isize);
+        }
+    }
+}
+
+/// The outer window size whose client area is `client` DIPs at `dpi`.
+fn window_size(client: (i32, i32), dpi: u32) -> (i32, i32) {
+    let mut rc = RECT { left: 0, top: 0, right: scale(client.0, dpi), bottom: scale(client.1, dpi) };
+    unsafe {
+        log::if_err(
+            "AdjustWindowRectExForDpi",
+            AdjustWindowRectExForDpi(&mut rc, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
+        );
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
 }
 
 fn item(dlg: HWND, id: i32) -> HWND {
@@ -228,13 +294,15 @@ pub fn show(
         on_custom_colors,
         bg_brush: unsafe { CreateSolidBrush(palette.window_bg) },
         field_brush: unsafe { CreateSolidBrush(palette.editor_bg) },
+        layout: RefCell::new(Vec::new()),
+        client: Cell::new((420, 560)),
+        fonts: RefCell::new(None),
     });
 
     let dpi = crate::win::dpi_of(owner);
     let s = |v: i32| scale(v, dpi);
-    let ui_font = message_font(dpi, false);
-    let bold_font = message_font(dpi, true);
-    let _fonts = Fonts(ui_font, bold_font);
+    let dlg_fonts = Fonts::at(dpi);
+    let (ui_font, bold_font) = (dlg_fonts.0, dlg_fonts.1);
 
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -281,6 +349,9 @@ pub fn show(
     };
     // Cleared again before the state is freed, on every way out of this function.
     let state = WindowData::attach(hwnd, state);
+    // Owned by the state from here: deleted after the window, and replaceable on a DPI
+    // change.
+    *state.fonts.borrow_mut() = Some(dlg_fonts);
     crate::theme::set_title_bar_dark(hwnd, palette.dark);
 
     // ---- controls ----
@@ -288,6 +359,8 @@ pub fn show(
     // empty font name, システムの既定 and unchecked boxes, which 保存 would then store; so
     // a dialog missing any is not shown at all.
     let failed: RefCell<Option<windows::core::Error>> = RefCell::new(None);
+    // Each control's DIP rectangle, for placing it again when the DPI changes.
+    let placed: RefCell<Vec<Placed>> = RefCell::new(Vec::new());
     let make =
         |class: PCWSTR, text: &str, style: u32, ex: u32, id: i32, x: i32, y: i32, cx: i32, cy: i32, f: HFONT| -> HWND {
             let text = wide(text);
@@ -311,6 +384,7 @@ pub fn show(
                     HWND::default()
                 });
                 send(h, WM_SETFONT, f.0 as usize, 1);
+                placed.borrow_mut().push(Placed { hwnd: h, rect: (x, y, cx, cy), bold: f == bold_font, buddy: None });
                 h
             }
         };
@@ -391,6 +465,9 @@ pub fn show(
                 0,
                 ui_font,
             );
+            if let Some(p) = placed.borrow_mut().last_mut() {
+                p.buddy = Some(edit);
+            }
             send(updown, UDM_SETBUDDY, edit.0 as usize, 0);
             send(updown, UDM_SETRANGE32, limits::MIN_FONT_SIZE as usize, limits::MAX_FONT_SIZE as isize);
             send(updown, UDM_SETPOS32, 0, size.round() as isize);
@@ -514,17 +591,13 @@ pub fn show(
         }
     }
 
+    *state.layout.borrow_mut() = placed.take();
+    state.client.set((420, y));
+
     // Fit the window to the content.
     unsafe {
-        let mut rc = RECT { left: 0, top: 0, right: s(420), bottom: s(y) };
-        crate::log::if_err(
-            "AdjustWindowRectExForDpi",
-            AdjustWindowRectExForDpi(&mut rc, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
-        );
-        crate::log::if_err(
-            "SetWindowPos",
-            SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER),
-        );
+        let (w, h) = window_size(state.client.get(), dpi);
+        crate::log::if_err("SetWindowPos", SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(theme));
     }
@@ -662,6 +735,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Moved to a monitor of another DPI: a hand-built window's controls and fonts
+            // are not scaled by the system. Keep the top-left the system suggests, size the
+            // frame for the content at the new DPI, then place the controls again.
+            let dpi = u32::from(crate::win::hiword(wparam.0));
+            let Some(suggested) = (unsafe { crate::win::lparam_ref::<RECT>(lparam) }).copied() else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
+            let new_fonts = Fonts::at(dpi);
+            // Copied out: placing sends messages that come back to this procedure.
+            let controls = state.layout.borrow().clone();
+            let (w, h) = window_size(state.client.get(), dpi);
+            unsafe {
+                log::if_err(
+                    "SettingsDialog DPI SetWindowPos",
+                    SetWindowPos(hwnd, None, suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE),
+                );
+            }
+            place(&controls, dpi, &new_fonts);
+            // The old fonts are deleted only now that no control uses them.
+            let old = state.fonts.replace(Some(new_fonts));
+            drop(old);
             LRESULT(0)
         }
         DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | ID_OK as isize),
