@@ -344,7 +344,11 @@ pub struct State {
     settings: SettingsStore,
     /// What the error banner shows, oldest first.
     errors: Vec<String>,
-    html: String,
+    /// The rendered page. Shared, not cloned, with the preview call that follows each
+    /// render (which must not hold `state` borrowed): up to a few MB per keystroke.
+    /// `Rc<String>`, not `Rc<str>`: building an `Rc<str>` from the renderer's `String`
+    /// would copy it all over again.
+    html: Rc<String>,
     /// What the preview's copy buttons copy, by index, and the token their links carry
     /// (`render::parse_copy_link`).
     code_blocks: Vec<String>,
@@ -748,7 +752,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             zoom: 100,
             settings,
             errors: Vec::new(),
-            html: String::new(),
+            html: Rc::default(),
             code_blocks: Vec::new(),
             copy_token: 0,
             lines: 1,
@@ -1518,7 +1522,7 @@ impl App {
             let mut st = self.state.borrow_mut();
             st.lines = line_endings::count_lines(&text);
             st.chars = text.len();
-            st.html = rendered.html;
+            st.html = Rc::new(rendered.html);
             st.code_blocks = rendered.code_blocks;
             st.copy_token = copy_token;
         }
@@ -1527,7 +1531,9 @@ impl App {
     }
 
     pub fn refresh_preview(&self) {
-        let html = self.state.borrow().html.clone();
+        // A second handle on the page, not a copy of it; the borrow ends here, before
+        // WebView2 is called.
+        let html = Rc::clone(&self.state.borrow().html);
         preview::navigate(self, &html);
     }
 
