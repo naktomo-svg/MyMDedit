@@ -154,23 +154,33 @@ pub fn accelerator_command(vk: u16, ctrl: bool, shift: bool) -> Option<u16> {
     ACCELERATORS.iter().find(|a| a.0 == vk && a.1 == ctrl && a.2 == shift).map(|a| a.3)
 }
 
-/// How a shortcut is written for people: `Ctrl+Shift+S`.
-fn key_text(vk: u16, ctrl: bool, shift: bool) -> String {
+/// How a shortcut is written for people: `Ctrl+Shift+S`. `None` for a key not named
+/// here — never a guess: any other code read as a character (F3 is 0x72, "r") would
+/// label a menu with the wrong key. A test checks every key in ACCELERATORS has a name.
+fn key_text(vk: u16, ctrl: bool, shift: bool) -> Option<String> {
     let key = match vk {
         v if v == VK_RETURN.0 => "Enter".to_string(),
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => "+".to_string(),
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => "-".to_string(),
         v if v == VK_NUMPAD0.0 => "0".to_string(),
-        // Letters and digits are their own virtual-key codes.
-        v => char::from(v as u8).to_string(),
+        // Letters and digits, and only they, are their own virtual-key codes.
+        v @ (0x30..=0x39 | 0x41..=0x5A) => char::from(v as u8).to_string(),
+        _ => return None,
     };
-    format!("{}{}{key}", if ctrl { "Ctrl+" } else { "" }, if shift { "Shift+" } else { "" })
+    Some(format!("{}{}{key}", if ctrl { "Ctrl+" } else { "" }, if shift { "Shift+" } else { "" }))
 }
 
 /// The shortcut shown for `cmd`: its first entry in ACCELERATORS, so menus and the
 /// shortcut list name the key that actually works.
 fn shortcut_of(cmd: u16) -> Option<String> {
-    ACCELERATORS.iter().find(|a| a.3 == cmd).map(|&(vk, ctrl, shift, _)| key_text(vk, ctrl, shift))
+    ACCELERATORS.iter().find(|a| a.3 == cmd).and_then(|&(vk, ctrl, shift, _)| key_text(vk, ctrl, shift))
+}
+
+/// Where 行へ移動 puts the caret for the 1-based `line` the dialog returned. The dialog
+/// never returns 0, but that bound is its module's promise, not this one's: 0 reads as
+/// the first line rather than panicking (or wrapping) inside a window procedure.
+fn goto_target(text: &[u16], line: usize) -> usize {
+    md_ops::line_start_of(text, line.saturating_sub(1))
 }
 
 /// A row of ヘルプ → ショートカット一覧.
@@ -334,8 +344,11 @@ pub struct State {
     settings: SettingsStore,
     /// What the error banner shows, oldest first.
     errors: Vec<String>,
-    palette: Palette,
-    html: String,
+    /// The rendered page. Shared, not cloned, with the preview call that follows each
+    /// render (which must not hold `state` borrowed): up to a few MB per keystroke.
+    /// `Rc<String>`, not `Rc<str>`: building an `Rc<str>` from the renderer's `String`
+    /// would copy it all over again.
+    html: Rc<String>,
     /// What the preview's copy buttons copy, by index, and the token their links carry
     /// (`render::parse_copy_link`).
     code_blocks: Vec<String>,
@@ -616,7 +629,7 @@ struct FindData {
     replace: [u16; 512],
 }
 
-/// `App::busy` held from `App::try_busy` until dropped, so no early return or `?` can
+/// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
 /// leave it set — a stuck `busy` refuses every later modal command and every close.
 struct Busy<'a>(&'a Cell<bool>);
 
@@ -632,6 +645,46 @@ impl<'a> Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.set(false);
+    }
+}
+
+/// Proof that a modal of ours may be shown now, from `App::modal` until dropped. Every
+/// `App` method that shows modal UI (a prompt, a picker, a dialog, a popup menu, a
+/// browser launch that can pump DDE messages) takes `&ModalScope`, so none can be called
+/// without one — which method is modal is stated by its signature, not by a list.
+///
+/// Dropping it frees `busy` first and then runs `then` (`App::deliver_deferred`: what
+/// arrived while the modal was up), once, on every way out of the scope.
+struct ModalScope<'a> {
+    busy: Option<Busy<'a>>,
+    then: Option<Box<dyn FnOnce() + 'a>>,
+}
+
+impl<'a> ModalScope<'a> {
+    /// `None` when `flag` is already held (another modal is up); `then` is not run.
+    fn try_take(flag: &'a Cell<bool>, then: impl FnOnce() + 'a) -> Option<Self> {
+        let busy = Busy::try_take(flag)?;
+        Some(ModalScope { busy: Some(busy), then: Some(Box::new(then)) })
+    }
+
+    /// Ends the scope without running `then`: what waited stays queued for the end of
+    /// the next modal (when the session is about to end, nothing new may appear).
+    fn release_without_delivering(mut self) {
+        self.then = None;
+    }
+}
+
+impl Drop for ModalScope<'_> {
+    fn drop(&mut self) {
+        // Freed first: what `then` delivers takes it again for its own prompts.
+        drop(self.busy.take());
+        let then = self.then.take();
+        // Unwinding from a panic: no prompts now, and a second panic would abort.
+        if let Some(then) = then
+            && !std::thread::panicking()
+        {
+            then();
+        }
     }
 }
 
@@ -655,6 +708,10 @@ impl Drop for SuppressDirty<'_> {
 
 pub struct App {
     ui: Cell<Ui>,
+    /// The current theme's colors. A `Cell`, not part of `state`: `main_proc` reads it for
+    /// every message (the menu bar's painting), and a `state` borrow there would panic on
+    /// any message that arrives while `state` is mutably borrowed.
+    palette: Cell<Palette>,
     state: RefCell<State>,
     pub preview: RefCell<Preview>,
     /// Set while the app itself replaces the text, so the change is not "dirty".
@@ -729,13 +786,13 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
     let (disk_tx, disk_rx) = std::sync::mpsc::channel();
     let app = Rc::new(App {
         ui: Cell::new(Ui::default()),
+        palette: Cell::new(Palette::new(dark)),
         state: RefCell::new(State {
             doc: DocState::default(),
             zoom: 100,
             settings,
             errors: Vec::new(),
-            palette: Palette::new(dark),
-            html: String::new(),
+            html: Rc::default(),
             code_blocks: Vec::new(),
             copy_token: 0,
             lines: 1,
@@ -784,9 +841,11 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         "Startup",
         "サンプル文書を表示できませんでした。",
     );
-    if let Some(path) = launch_file {
+    if let Some(path) = launch_file
+        && let Some(modal) = app.modal()
+    {
         // Falls back to the sample document (with the error banner) if unreadable.
-        app.open_path(&path);
+        app.open_path(&modal, &path);
     }
     app.rebuild_recent_menu();
     preview::start(&app, ui.hwnd);
@@ -837,6 +896,18 @@ fn push_banner_message(messages: &mut Vec<String>, message: &str) {
     }
 }
 
+/// The banner for a failed read: `message` (which names the file) and then the cause.
+fn file_error_message(message: &str, e: &ReadError) -> String {
+    format!("{message} ({e})")
+}
+
+/// The "can't do that now" answer to a click or a key.
+fn beep() {
+    unsafe {
+        let _ = MessageBeep(MB_OK);
+    }
+}
+
 fn is_dark(theme: Theme) -> bool {
     match theme {
         Theme::System => theme::system_prefers_dark(),
@@ -856,6 +927,16 @@ impl App {
 
     fn hwnd(&self) -> HWND {
         self.ui.get().hwnd
+    }
+
+    /// The only way `ui` changes after the window is built. `f` gets the current value
+    /// and nothing can run between the read and the write back, so a field another path
+    /// changed in the meantime (the find dialog's handle, cleared by FR_DIALOGTERM) is
+    /// never overwritten with a stale copy. `f` must not call into `App` or Win32.
+    fn update_ui(&self, f: impl FnOnce(&mut Ui)) {
+        let mut ui = self.ui.get();
+        f(&mut ui);
+        self.ui.set(ui);
     }
 
     pub fn main_hwnd(&self) -> HWND {
@@ -1113,17 +1194,17 @@ impl App {
     }
 
     fn create_fonts(&self) {
-        let mut ui = self.ui.get();
-        let old = ui.fonts;
+        let dpi = self.ui.get().dpi;
         let icon_face = self.state.borrow().icon_face;
-        ui.fonts = Fonts {
-            ui: win::message_font(ui.dpi, false),
-            bold: win::message_font(ui.dpi, true),
-            icon: win::font(icon_face, scale(16, ui.dpi), false),
-            icon_small: win::font(icon_face, scale(10, ui.dpi), false),
-            menu: win::menu_font(ui.dpi),
+        let fonts = Fonts {
+            ui: win::message_font(dpi, false),
+            bold: win::message_font(dpi, true),
+            icon: win::font(icon_face, scale(16, dpi), false),
+            icon_small: win::font(icon_face, scale(10, dpi), false),
+            menu: win::menu_font(dpi),
         };
-        self.ui.set(ui);
+        let mut old = Fonts::default();
+        self.update_ui(|ui| old = std::mem::replace(&mut ui.fonts, fonts));
         for f in [old.ui, old.bold, old.icon, old.icon_small, old.menu] {
             win::delete_font(f);
         }
@@ -1144,7 +1225,7 @@ impl App {
         let ui = self.ui.get();
         let dark = is_dark(self.state.borrow().settings.current().theme);
         let palette = Palette::new(dark);
-        self.state.borrow_mut().palette = palette;
+        self.palette.set(palette);
         theme::set_app_dark_mode(dark);
         theme::allow_dark_for_window(ui.hwnd, dark);
         theme::set_title_bar_dark(ui.hwnd, dark);
@@ -1152,6 +1233,13 @@ impl App {
         theme::set_control_theme(ui.tooltip, dark, "DarkMode_Explorer");
         self.editor().set_background(palette.editor_bg);
         preview::set_background(self, palette.editor_bg);
+        self.repaint_chrome();
+    }
+
+    /// Repaints what the app draws itself — the menu bar, the window, the toolbar buttons —
+    /// after their colors or fonts changed.
+    fn repaint_chrome(&self) {
+        let ui = self.ui.get();
         unsafe {
             let _ = DrawMenuBar(ui.hwnd);
             // Repaint the non-client area too: the menu bar is painted there.
@@ -1170,7 +1258,7 @@ impl App {
             (
                 dialogs::resolve_font(&s.editor_font_family, &st.installed_fonts, "Consolas"),
                 s.editor_font_size,
-                st.palette.editor_text,
+                self.palette.get().editor_text,
             )
         };
         let _suppress = self.suppress_dirty();
@@ -1262,11 +1350,11 @@ impl App {
     fn paint(&self) {
         let ui = self.ui.get();
         let s = |v: i32| scale(v, ui.dpi);
-        let (layout, palette, error, footer_texts) = {
+        let palette = self.palette.get();
+        let (layout, error, footer_texts) = {
             let st = self.state.borrow();
             (
                 st.layout,
-                st.palette,
                 (!st.errors.is_empty()).then(|| st.errors.join("\n")),
                 [
                     format!("行: {}", group_thousands(st.lines)),
@@ -1348,7 +1436,7 @@ impl App {
 
     fn draw_button(&self, dis: &DRAWITEMSTRUCT) {
         let ui = self.ui.get();
-        let palette = self.state.borrow().palette;
+        let palette = self.palette.get();
         let hovered = self.hovered.get() == dis.hwndItem;
         let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
         let is_error_close = dis.CtlID == ID_ERROR_CLOSE as u32;
@@ -1427,12 +1515,15 @@ impl App {
         self.layout();
     }
 
+    /// `message` names the file (`read_and_apply` builds it); the cause follows it. An
+    /// encoding error's text is written for the user but does not say which file it is
+    /// about — a file opened from the command line or a drop shows it over the sample.
     fn report_file_error(&self, context: &str, message: &str, e: &ReadError) {
-        match e {
-            // Already written for the user.
-            ReadError::InvalidEncoding(_) | ReadError::ContainsNul => self.report_error(context, &e.to_string(), None),
-            ReadError::Io(io) => self.report_error(context, &format!("{message} ({io})"), Some(io)),
-        }
+        let cause: Option<&dyn std::fmt::Display> = match e {
+            ReadError::Io(io) => Some(io),
+            ReadError::InvalidEncoding(_) | ReadError::ContainsNul => None,
+        };
+        self.report_error(context, &file_error_message(message, e), cause);
     }
 
     fn dismiss_error(&self) {
@@ -1487,7 +1578,7 @@ impl App {
             let mut st = self.state.borrow_mut();
             st.lines = line_endings::count_lines(&text);
             st.chars = text.len();
-            st.html = rendered.html;
+            st.html = Rc::new(rendered.html);
             st.code_blocks = rendered.code_blocks;
             st.copy_token = copy_token;
         }
@@ -1496,7 +1587,9 @@ impl App {
     }
 
     pub fn refresh_preview(&self) {
-        let html = self.state.borrow().html.clone();
+        // A second handle on the page, not a copy of it; the borrow ends here, before
+        // WebView2 is called.
+        let html = Rc::clone(&self.state.borrow().html);
         preview::navigate(self, &html);
     }
 
@@ -1520,9 +1613,20 @@ impl App {
         (st.zoom, st.scroll_ratio)
     }
 
-    /// Takes the modal re-entrancy guard; `None` when a modal of ours is already up.
-    fn try_busy(&self) -> Option<Busy<'_>> {
-        Busy::try_take(&self.busy)
+    /// Takes the modal re-entrancy guard; `None` when a modal of ours is already up. When
+    /// the scope ends, what waited for it is delivered (`deliver_deferred`).
+    fn modal(&self) -> Option<ModalScope<'_>> {
+        ModalScope::try_take(&self.busy, || self.deliver_deferred())
+    }
+
+    /// `modal` for something the user just asked for: refused, it beeps rather than
+    /// doing nothing without a word.
+    fn modal_or_beep(&self) -> Option<ModalScope<'_>> {
+        let modal = self.modal();
+        if modal.is_none() {
+            beep();
+        }
+        modal
     }
 
     /// Changes the editor makes until the guard drops are the app's own, not the user's.
@@ -1694,11 +1798,12 @@ impl App {
         self.persist_settings(|s| s.custom_colors = colors);
     }
 
-    fn open_settings(&self) {
-        let (current, fonts, palette) = {
+    fn open_settings(&self, _modal: &ModalScope) {
+        let (current, fonts) = {
             let st = self.state.borrow();
-            (st.settings.current().clone(), st.installed_fonts.clone(), st.palette)
+            (st.settings.current().clone(), st.installed_fonts.clone())
         };
+        let palette = self.palette.get();
         let fonts = if fonts.is_empty() { vec!["Segoe UI".into(), "Consolas".into()] } else { fonts };
         let edits = match settings_dialog::show(
             self.hwnd(),
@@ -1800,21 +1905,19 @@ impl App {
 
     /// Step 1 of opening from a recent folder: confirm the folder can be listed, off the
     /// UI thread — an unreachable network drive blocks for the SMB/DNS timeout.
-    fn open_from_recent(&self, index: usize) {
+    /// Taken under `ModalScope` like the modal commands, though it shows nothing itself:
+    /// a result it picks up is delivered (with its prompt and picker) as the scope ends.
+    fn open_from_recent(&self, _modal: &ModalScope, index: usize) {
         let Some(folder) = self.current_settings().recent_folders.get(index).cloned() else {
             return;
         };
         let probing = self.state.borrow().probing_folder.clone();
         if probing.as_deref() == Some(folder.as_str()) {
             // The same folder again. A doorbell may have been lost; pick up a result that
-            // is already there.
-            if self.collect_probe_result() {
-                self.deliver_deferred();
-            } else {
+            // is already there (delivered when `_modal` ends).
+            if !self.collect_probe_result() {
                 // Still checking (an unreachable network drive takes a while).
-                unsafe {
-                    let _ = MessageBeep(MB_OK);
-                }
+                beep();
             }
             return;
         }
@@ -1861,31 +1964,36 @@ impl App {
         found
     }
 
-    /// Handles what waited for a modal dialog to close, unless one is up; then it is
-    /// retried when that dialog's command finishes (see `command`): a waiting probe
-    /// result (it opens a discard prompt and a file picker, which must never stack on
-    /// another modal) and a disk check whose result was dropped.
+    /// Handles what waited for a modal dialog to close, unless one is up; then it runs
+    /// again when that modal's `ModalScope` ends: a waiting probe result (it opens a
+    /// discard prompt and a file picker, which must never stack on another modal) and a
+    /// disk check whose result was dropped.
     fn deliver_deferred(&self) {
         // Once closing is decided the window may already be destroyed (終了 runs
         // DestroyWindow inside its command): a prompt owned by it must not appear.
         if self.close_confirmed.get() {
             return;
         }
-        let Some(busy) = self.try_busy() else { return };
+        let Some(modal) = self.modal() else { return };
         let pending = self.pending_probe.borrow_mut().take();
-        if let Some((folder, result)) = pending {
-            self.on_folder_probed(&folder, result);
-        }
-        drop(busy);
-        if self.disk_recheck.take() {
-            self.check_external_change();
+        match pending {
+            // When `modal` ends this runs again for the rest: the disk recheck, and a
+            // newer probe result that arrived while this one's prompts were up.
+            Some((folder, result)) => self.on_folder_probed(&modal, &folder, result),
+            None => {
+                // Nothing of its own was shown: coming back here would only loop.
+                modal.release_without_delivering();
+                if self.disk_recheck.take() {
+                    self.check_external_change();
+                }
+            }
         }
     }
 
     /// Step 2: the probe's verdict. Only "not found" drops the entry; access denied or
     /// a disconnected drive are likely temporary and the entry is the way back. A verdict
     /// on a folder that is no longer the one being probed is stale and dropped.
-    fn on_folder_probed(&self, probed: &str, result: std::io::Result<()>) {
+    fn on_folder_probed(&self, modal: &ModalScope, probed: &str, result: std::io::Result<()>) {
         let folder = {
             let mut st = self.state.borrow_mut();
             if st.probing_folder.as_deref() != Some(probed) {
@@ -1929,11 +2037,11 @@ impl App {
         // The discard prompt comes after the probe, so a stale entry never asks
         // 「保存しますか」 only to abort; and before the picker, so a save it triggers is
         // never followed by loading a pre-save snapshot of that file.
-        if !self.confirm_discard(false) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
         match dialogs::open_file(self.hwnd(), Some(Path::new(&folder))) {
-            Ok(Some(path)) => self.read_and_apply(&path, "OpenFromFolder", "ファイルを開けませんでした。"),
+            Ok(Some(path)) => self.read_and_apply(&path, "OpenFromFolder", "ファイルを開けませんでした"),
             Ok(None) => {}
             Err(e) => self.report_error(
                 "OpenFromFolder",
@@ -1949,13 +2057,13 @@ impl App {
     /// is cancelled leaves the document dirty, which reads as "not safe".
     /// `fail_open` decides what an undisplayable prompt means (true only for closing
     /// the window, so it can never become unclosable).
-    fn confirm_discard(&self, fail_open: bool) -> bool {
+    fn confirm_discard(&self, modal: &ModalScope, fail_open: bool) -> bool {
         if !self.state.borrow().doc.dirty() {
             return true;
         }
         match dialogs::confirm_discard(self.hwnd()) {
             Ok(DiscardChoice::Save) => {
-                self.save();
+                self.save(modal);
                 !self.state.borrow().doc.dirty()
             }
             Ok(DiscardChoice::Discard) => true,
@@ -1967,8 +2075,8 @@ impl App {
         }
     }
 
-    fn new_document(&self) {
-        if !self.confirm_discard(false) {
+    fn new_document(&self, modal: &ModalScope) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
         self.load_document(
@@ -1979,24 +2087,24 @@ impl App {
         );
     }
 
-    fn open(&self) {
+    fn open(&self, modal: &ModalScope) {
         // Gate before the picker: a save the gate triggers must never be followed by
         // loading a pre-save snapshot of the file it just wrote.
-        if !self.confirm_discard(false) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
         match dialogs::open_file(self.hwnd(), None) {
-            Ok(Some(path)) => self.read_and_apply(&path, "Open", "ファイルを開けませんでした。"),
+            Ok(Some(path)) => self.read_and_apply(&path, "Open", "ファイルを開けませんでした"),
             Ok(None) => {}
             Err(e) => self.report_error("Open", &format!("ファイルを開けませんでした。 ({})", e.message()), Some(&e)),
         }
     }
 
-    fn open_path(&self, path: &Path) {
-        if !self.confirm_discard(false) {
+    fn open_path(&self, modal: &ModalScope, path: &Path) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
-        self.read_and_apply(path, "OpenFile", &format!("ファイルを開けませんでした: {}", path.display()));
+        self.read_and_apply(path, "OpenFile", "ファイルを開けませんでした");
     }
 
     /// A file dropped on the window. Opened later, from `WM_APP_OPEN_DROPPED`: an editor
@@ -2028,20 +2136,21 @@ impl App {
         if self.close_confirmed.get() {
             return;
         }
-        let Some(busy) = self.try_busy() else {
+        let Some(modal) = self.modal() else {
             log::error("FileDrop", format!("ignored a drop while a dialog is open: {}", path.display()));
             return;
         };
-        self.open_path(&path);
-        drop(busy);
-        self.deliver_deferred();
+        self.open_path(&modal, &path);
     }
 
-    /// On failure the current document is deliberately left untouched.
-    fn read_and_apply(&self, path: &Path, context: &str, message: &str) {
+    /// On failure the current document is deliberately left untouched. `what` is the
+    /// failure without the file (「ファイルを開けませんでした」); the message adds the path,
+    /// so every way in names the file it is about.
+    fn read_and_apply(&self, path: &Path, context: &str, what: &str) {
+        let message = format!("{what}: {}", path.display());
         match document::read(path) {
-            Ok(doc) => self.apply_opened(doc, context, message),
-            Err(e) => self.report_file_error(context, message, &e),
+            Ok(doc) => self.apply_opened(doc, context, &message),
+            Err(e) => self.report_file_error(context, &message, &e),
         }
     }
 
@@ -2053,13 +2162,13 @@ impl App {
         }
     }
 
-    fn save(&self) {
+    fn save(&self, modal: &ModalScope) {
         let (path, format, recorded, name) = {
             let st = self.state.borrow();
             (st.doc.path().map(Path::to_path_buf), st.doc.format(), st.doc.disk_stamp(), st.doc.name().to_owned())
         };
         let Some(path) = path else {
-            self.save_as();
+            self.save_as(modal);
             return;
         };
         if let Some(recorded) = recorded
@@ -2088,7 +2197,7 @@ impl App {
         self.record_recent_folder(&path);
     }
 
-    fn save_as(&self) {
+    fn save_as(&self, _modal: &ModalScope) {
         let (name, format) = {
             let st = self.state.borrow();
             (st.doc.name().to_owned(), st.doc.format())
@@ -2199,8 +2308,8 @@ impl App {
         let Some((checked_path, checked_stamp, change)) = self.disk_rx.try_iter().last() else { return };
         self.disk_check_running.set(false);
         // Our own modal is up: the result may be stale by the time it closes, so check
-        // again then (`deliver_deferred`).
-        let Some(busy) = self.try_busy() else {
+        // again then (`deliver_deferred`, as that modal's scope ends).
+        let Some(_modal) = self.modal() else {
             self.disk_recheck.set(true);
             return;
         };
@@ -2219,18 +2328,17 @@ impl App {
                     false
                 });
                 if reload {
-                    self.read_and_apply(&path, "Reload", &format!("ファイルを読み込み直せませんでした: {}", path.display()));
+                    self.read_and_apply(&path, "Reload", "ファイルを読み込み直せませんでした");
                 }
             }
         }
-        drop(busy);
-        self.deliver_deferred();
     }
 
-    fn exit(&self) {
-        if !self.confirm_discard(false) {
+    fn exit(&self, modal: &ModalScope) {
+        if !self.confirm_discard(modal, false) {
             return;
         }
+        // Set before the scope ends: what it would deliver must not appear any more.
         self.close_confirmed.set(true);
         unsafe {
             let _ = DestroyWindow(self.hwnd());
@@ -2252,17 +2360,18 @@ impl App {
         // Another modal dialog is already up: don't stack a prompt on it. The block
         // reason stays, so the user sees why and can choose there; it goes once the
         // document is clean again (`mark_clean`) or the session is cancelled.
-        let Some(busy) = self.try_busy() else { return false };
+        let Some(modal) = self.modal() else { return false };
         // An undisplayable prompt blocks rather than discards: the shutdown screen still
         // lets the user end the session deliberately.
-        let ok = self.confirm_discard(false);
-        drop(busy);
+        let ok = self.confirm_discard(&modal, false);
         if ok {
+            // The session is about to end: no prompt or picker for what waited (it stays
+            // queued, should the session be cancelled after all).
+            modal.release_without_delivering();
             self.release_shutdown_block();
-        } else {
-            // The session continues: hand over anything that waited for this prompt.
-            self.deliver_deferred();
         }
+        // Otherwise the session continues: as `modal` ends, what waited for this prompt
+        // is handed over.
         ok
     }
 
@@ -2275,19 +2384,19 @@ impl App {
     fn on_close_request(&self) {
         // A modal dialog of ours is up (its own loop delivered this, e.g. from the taskbar).
         // Closing under it would stack a second prompt; the user can close once it's gone.
-        let Some(busy) = self.try_busy() else { return };
+        let Some(modal) = self.modal() else { return };
         // The prompt below is itself a modal: while it is up, a second WM_CLOSE or a
         // folder-probe result must wait like they do for any other modal.
-        let close = self.close_confirmed.get() || self.confirm_discard(true);
-        drop(busy);
+        let close = self.close_confirmed.get() || self.confirm_discard(&modal, true);
         if close {
+            // Set before the scope ends, so it delivers nothing to a closing window.
             self.close_confirmed.set(true);
+            drop(modal);
             unsafe {
                 let _ = DestroyWindow(self.hwnd());
             }
-        } else {
-            self.deliver_deferred();
         }
+        // Otherwise what waited for the prompt is handed over as `modal` ends.
     }
 
     // ---- editing -------------------------------------------------------------------
@@ -2342,7 +2451,7 @@ impl App {
     }
 
     /// 見出しへ移動: the document's headings as a popup menu at the editor's top-left.
-    fn show_outline(&self) {
+    fn show_outline(&self, _modal: &ModalScope) {
         let editor = self.editor();
         let Ok(text) = editor.text().inspect_err(|e| log::error("show_outline", e)) else { return };
         let headings = md_ops::headings(&text);
@@ -2375,15 +2484,15 @@ impl App {
     }
 
     /// 行へ移動: asks for a line number and puts the caret at that line's start.
-    fn goto_line(&self) {
+    fn goto_line(&self, _modal: &ModalScope) {
         let editor = self.editor();
         let Ok((text, start, _)) = editor.text_and_selection().inspect_err(|e| log::error("goto_line", e)) else {
             return;
         };
         let current = md_ops::line_index_at(&text, start) + 1;
-        let palette = self.state.borrow().palette;
+        let palette = self.palette.get();
         match goto_dialog::show(self.hwnd(), current, line_endings::count_lines(&text), palette) {
-            Ok(Some(line)) => self.select_and_reveal(md_ops::line_start_of(&text, line - 1), 0),
+            Ok(Some(line)) => self.select_and_reveal(goto_target(&text, line), 0),
             Ok(None) => {}
             Err(e) => self.report_error(
                 "GotoLine",
@@ -2411,11 +2520,11 @@ impl App {
         Some(menu)
     }
 
-    fn show_dropdown(&self, button_id: u16) {
+    /// The toolbar button's menu. Returns the chosen command, which the caller runs while
+    /// still inside the scope, before what waited on the menu is delivered.
+    fn show_dropdown(&self, _modal: &ModalScope, button_id: u16) -> Option<u16> {
         let ui = self.ui.get();
-        let Some(index) = TOOL_BUTTONS.iter().position(|b| b.id == button_id) else {
-            return;
-        };
+        let index = TOOL_BUTTONS.iter().position(|b| b.id == button_id)?;
         let button = ui.buttons[index];
         let items: &[(u16, &str)] = if button_id == ID_HEADING {
             &[(ID_H1, "見出し1\t# 見出し"), (ID_H2, "見出し2\t## 見出し"), (ID_H3, "見出し3\t### 見出し")]
@@ -2430,10 +2539,8 @@ impl App {
                 (ID_TASK, "タスクリスト\t- [ ] タスク"),
             ]
         };
-        let Some(menu) = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text))) else {
-            return;
-        };
-        unsafe {
+        let menu = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text)))?;
+        let cmd = unsafe {
             let mut rc = RECT::default();
             let _ = GetWindowRect(button, &mut rc);
             let cmd = TrackPopupMenu(
@@ -2446,24 +2553,22 @@ impl App {
                 None,
             );
             let _ = DestroyMenu(menu);
-            if cmd.0 != 0 {
-                self.command(cmd.0 as u16);
-            } else {
-                self.editor().focus();
-            }
-        }
+            cmd.0
+        };
+        // TrackPopupMenu answers 0 for "none chosen"; the ids are this menu's own u16s.
+        u16::try_from(cmd).ok().filter(|&c| c != 0)
     }
 
     // ---- help ------------------------------------------------------------------------
 
-    fn show_shortcuts(&self) {
+    fn show_shortcuts(&self, _modal: &ModalScope) {
         if let Err(e) = dialogs::show_shortcuts(self.hwnd(), &shortcut_help_text()) {
             self.report_error("Shortcuts", "ショートカット一覧を表示できませんでした。", Some(&e));
         }
         self.editor().focus();
     }
 
-    fn show_about(&self) {
+    fn show_about(&self, _modal: &ModalScope) {
         let text = dialogs::about_text(
             env!("CARGO_PKG_VERSION"),
             env!("MYMDEDIT_COPYRIGHT"),
@@ -2478,7 +2583,8 @@ impl App {
         self.editor().focus();
     }
 
-    fn open_project_page(&self, page: ProjectPage) {
+    /// Modal too: ShellExecuteEx can pump messages (DDE) while it starts the browser.
+    fn open_project_page(&self, _modal: &ModalScope, page: ProjectPage) {
         if let Err(e) = dialogs::open_project_page(self.hwnd(), page) {
             self.report_open_failure(page, &e);
         }
@@ -2506,9 +2612,7 @@ impl App {
             }
             // Forget it now: should the new dialog fail, a dead handle left here would be
             // "focused" by every later Ctrl+F instead of a new one being made.
-            let mut ui = self.ui.get();
-            ui.find_dialog = HWND::default();
-            self.ui.set(ui);
+            self.update_ui(|ui| ui.find_dialog = HWND::default());
         }
         // Never a reference to FindData: the dialog writes through the pointers handed to
         // it below for as long as it is open, and a `&mut` they were derived from would be
@@ -2560,12 +2664,10 @@ impl App {
             return;
         }
         self.state.borrow_mut().find_is_replace = replace;
-        let mut ui = self.ui.get();
-        ui.find_dialog = dialog;
-        self.ui.set(ui);
+        self.update_ui(|ui| ui.find_dialog = dialog);
     }
 
-    fn find_message_box(&self, text: &str) {
+    fn find_message_box(&self, _modal: &ModalScope, text: &str) {
         let owner = self.ui.get().find_dialog;
         let owner = if owner.is_invalid() { self.hwnd() } else { owner };
         win::message_box(Some(owner), text, MB_OK | MB_ICONINFORMATION);
@@ -2588,32 +2690,23 @@ impl App {
             ((*data).fr.Flags, cut(&find), cut(&replace))
         };
         if flags.contains(FR_DIALOGTERM) {
-            let mut ui = self.ui.get();
-            ui.find_dialog = HWND::default();
-            self.ui.set(ui);
+            self.update_ui(|ui| ui.find_dialog = HWND::default());
             return;
         }
         // The find dialog is modeless and its own top-level window, so a modal of ours
         // does not disable it. Acting now would change the text under that modal (行へ移動
         // has already counted the lines; the reload prompt has already read `dirty`).
         // Its message boxes are modals too, so it takes `busy` like any modal command.
-        let Some(busy) = self.try_busy() else {
-            unsafe {
-                let _ = MessageBeep(MB_OK);
-            }
-            return;
-        };
-        self.find_or_replace(flags, query, replacement);
-        drop(busy);
-        self.deliver_deferred();
+        let Some(modal) = self.modal_or_beep() else { return };
+        self.find_or_replace(&modal, flags, query, replacement);
     }
 
-    fn find_or_replace(&self, flags: FINDREPLACE_FLAGS, query: Vec<u16>, replacement: Vec<u16>) {
+    fn find_or_replace(&self, modal: &ModalScope, flags: FINDREPLACE_FLAGS, query: Vec<u16>, replacement: Vec<u16>) {
         let case = flags.contains(FR_MATCHCASE);
         let whole = flags.contains(FR_WHOLEWORD);
         let editor = self.editor();
         if query.is_empty() {
-            self.find_message_box("検索する文字列を入力してください");
+            self.find_message_box(modal, "検索する文字列を入力してください");
             return;
         }
 
@@ -2623,14 +2716,14 @@ impl App {
             let Ok(text) = editor.text().inspect_err(|e| log::error("find_or_replace", e)) else { return };
             let matches = search::find_all(&text, &query, case, whole);
             let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
-                self.find_message_box("一致する文字列が見つかりませんでした");
+                self.find_message_box(modal, "一致する文字列が見つかりませんでした");
                 return;
             };
             // One replacement over the span covering every match: one undo step, one
             // re-render.
             editor.set_selection(start, end - start);
             editor.replace_selection(&new);
-            self.find_message_box(&format!("{}件を置換しました", matches.len()));
+            self.find_message_box(modal, &format!("{}件を置換しました", matches.len()));
             return;
         }
 
@@ -2657,48 +2750,18 @@ impl App {
         };
         match found {
             Some(i) => self.select_and_reveal(i, query.len()),
-            None => self.find_message_box("見つかりませんでした"),
+            None => self.find_message_box(modal, "見つかりませんでした"),
         }
     }
 
     // ---- dispatch --------------------------------------------------------------------
 
+    /// Commands that show no modal UI run here; the others go to `modal_command`. Which
+    /// is which is not a list: a method that shows modal UI takes `&ModalScope`, and none
+    /// can be had in this function.
     fn command(&self, id: u16) {
-        // Commands that open modal UI must not nest (e.g. a shortcut forwarded from the
-        // WebView while a dialog is already up). A popup menu (TrackPopupMenu) is a modal
-        // loop too: a folder-probe result arriving during it must wait.
-        let modal = matches!(
-            id,
-            ID_NEW
-                | ID_OPEN
-                | ID_SAVE
-                | ID_SAVE_AS
-                | ID_EXIT
-                | ID_SETTINGS
-                | ID_GOTO_LINE
-                | ID_OUTLINE
-                | ID_HEADING
-                | ID_MORE
-                | ID_SHORTCUTS
-                | ID_ABOUT
-                // ShellExecuteEx can pump messages (DDE) while it starts the browser.
-                | ID_HELP_GITHUB
-                | ID_HELP_RELEASES
-        ) || (ID_RECENT_BASE..ID_RECENT_END).contains(&id);
-        let busy = match modal {
-            true => match self.try_busy() {
-                Some(b) => Some(b),
-                None => return,
-            },
-            false => None,
-        };
         let editor = self.editor();
         match id {
-            ID_NEW => self.new_document(),
-            ID_OPEN => self.open(),
-            ID_SAVE => self.save(),
-            ID_SAVE_AS => self.save_as(),
-            ID_EXIT => self.exit(),
             ID_UNDO => editor.undo(),
             ID_REDO => editor.redo(),
             ID_CUT => editor.cut(),
@@ -2707,14 +2770,12 @@ impl App {
             ID_SELECT_ALL => editor.select_all(),
             ID_FIND => self.show_find(false),
             ID_REPLACE => self.show_find(true),
-            ID_SETTINGS => self.open_settings(),
             ID_ZOOM_IN => self.zoom_by(ZOOM_STEP),
             ID_ZOOM_OUT => self.zoom_by(-ZOOM_STEP),
             ID_ZOOM_RESET => self.set_zoom(100),
             ID_ERROR_CLOSE => self.dismiss_error(),
             ID_BOLD => self.apply_op(|t, s, l| md_ops::wrap_selection(t, s, l, "**", "**", "太字")),
             ID_ITALIC => self.apply_op(|t, s, l| md_ops::wrap_selection(t, s, l, "*", "*", "斜体")),
-            ID_HEADING | ID_MORE => self.show_dropdown(id),
             ID_H1 | ID_H2 | ID_H3 => {
                 let level = (id - ID_H1 + 1) as usize;
                 self.apply_op(|t, s, _| md_ops::set_heading(t, s, level));
@@ -2732,30 +2793,67 @@ impl App {
             ID_STRIKE => self.apply_op(|t, s, l| md_ops::wrap_selection(t, s, l, "~~", "~~", "取り消し線")),
             ID_CODE_BLOCK => self.apply_op(md_ops::code_block),
             ID_TASK => self.apply_op(md_ops::toggle_task),
-            ID_GOTO_LINE => self.goto_line(),
-            ID_OUTLINE => self.show_outline(),
-            ID_SHORTCUTS => self.show_shortcuts(),
-            ID_HELP_GITHUB => self.open_project_page(ProjectPage::Repository),
-            ID_HELP_RELEASES => self.open_project_page(ProjectPage::LatestRelease),
-            ID_ABOUT => self.show_about(),
-            id if (ID_RECENT_BASE..ID_RECENT_END).contains(&id) => {
-                self.open_from_recent((id - ID_RECENT_BASE) as usize)
-            }
-            _ => {}
+            ID_HEADING | ID_MORE => return self.dropdown_command(id),
+            _ => return self.modal_command(id),
         }
         if matches!(id, ID_UNDO | ID_REDO | ID_CUT | ID_COPY | ID_PASTE | ID_SELECT_ALL | ID_ERROR_CLOSE) {
             editor.focus();
         }
-        if let Some(busy) = busy {
-            drop(busy);
-            self.deliver_deferred();
+    }
+
+    /// Commands that show modal UI. They must not nest (e.g. a shortcut forwarded from the
+    /// WebView while a dialog is already up): one refused beeps. When the scope ends, what
+    /// arrived meanwhile (a folder-probe result, a disk check) is delivered.
+    fn modal_command(&self, id: u16) {
+        let index = id.wrapping_sub(ID_RECENT_BASE) as usize;
+        let action: fn(&App, &ModalScope, usize) = match id {
+            ID_NEW => |app, modal, _| app.new_document(modal),
+            ID_OPEN => |app, modal, _| app.open(modal),
+            ID_SAVE => |app, modal, _| app.save(modal),
+            ID_SAVE_AS => |app, modal, _| app.save_as(modal),
+            ID_EXIT => |app, modal, _| app.exit(modal),
+            ID_SETTINGS => |app, modal, _| app.open_settings(modal),
+            ID_GOTO_LINE => |app, modal, _| app.goto_line(modal),
+            ID_OUTLINE => |app, modal, _| app.show_outline(modal),
+            ID_SHORTCUTS => |app, modal, _| app.show_shortcuts(modal),
+            ID_ABOUT => |app, modal, _| app.show_about(modal),
+            ID_HELP_GITHUB => |app, modal, _| app.open_project_page(modal, ProjectPage::Repository),
+            ID_HELP_RELEASES => |app, modal, _| app.open_project_page(modal, ProjectPage::LatestRelease),
+            id if (ID_RECENT_BASE..ID_RECENT_END).contains(&id) => {
+                |app, modal, index| app.open_from_recent(modal, index)
+            }
+            _ => return, // Not a command (nothing to refuse, so no beep).
+        };
+        let Some(modal) = self.modal_or_beep() else { return };
+        action(self, &modal, index);
+    }
+
+    /// A toolbar button's menu (a popup menu is a modal loop too). The chosen command runs
+    /// inside the menu's scope, before what waited on it is delivered.
+    fn dropdown_command(&self, id: u16) {
+        let Some(modal) = self.modal_or_beep() else { return };
+        // The chosen command runs inside the scope, before what arrived while the menu
+        // was up is delivered as `modal` ends: a probe result delivered first could open
+        // another file, and 見出し1 would then land on that file. Every item is a
+        // command without modal UI (one that had it would be refused here, with a beep).
+        match self.show_dropdown(&modal, id) {
+            Some(cmd) => self.command(cmd),
+            None => self.editor().focus(),
         }
     }
 
+    /// The system's UI fonts changed (設定 → アクセシビリティ → テキストのサイズ, or the
+    /// message/menu font). The toolbar, banner, footer and menu bar draw with fonts made
+    /// from them, which otherwise stay as they were until the app restarts.
+    fn on_system_fonts_changed(&self) {
+        self.create_fonts();
+        self.layout();
+        self.repaint_chrome();
+    }
+
     fn on_dpi_changed(&self, dpi: u32, suggested: &RECT) {
-        let mut ui = self.ui.get();
-        ui.dpi = dpi;
-        self.ui.set(ui);
+        self.update_ui(|ui| ui.dpi = dpi);
+        let ui = self.ui.get();
         self.create_fonts();
         send(ui.tooltip, TTM_SETMAXTIPWIDTH, 0, tooltip_width(dpi));
         unsafe {
@@ -2784,8 +2882,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    let palette = app.state.borrow().palette;
-    if let Some(r) = theme::handle_menu_bar_message(hwnd, msg, wparam, lparam, &palette, app.ui.get().fonts.menu) {
+    // Nothing here may borrow `state`: this runs for every message, including one that
+    // arrives while `state` is mutably borrowed further up the stack.
+    if let Some(r) =
+        theme::handle_menu_bar_message(hwnd, msg, wparam, lparam, &app.palette.get(), app.ui.get().fonts.menu)
+    {
         return r;
     }
     if msg == app.find_message.get() && msg != 0 {
@@ -2924,6 +3025,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             let area = unsafe { win::lparam_string(lparam) };
             if area == "ImmersiveColorSet" && app.current_settings().theme == Theme::System {
                 app.reapply_display();
+            }
+            // wparam: the SystemParametersInfo action that changed. The message and menu
+            // fonts live in the non-client metrics.
+            if wparam.0 == SPI_SETNONCLIENTMETRICS.0 as usize {
+                app.on_system_fonts_changed();
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -3098,8 +3204,76 @@ unsafe extern "system" fn button_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{Busy, SuppressDirty, push_banner_message};
+    use super::{Busy, ModalScope, SuppressDirty, push_banner_message};
     use std::cell::Cell;
+
+    /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
+    /// takes the guard itself), however the scope ends; a refused scope runs nothing.
+    #[test]
+    fn modal_scope_frees_the_guard_then_delivers_once() {
+        let flag = Cell::new(false);
+        let runs = Cell::new(0);
+        let then = || {
+            assert!(!flag.get(), "the guard is free when the follow-up runs");
+            runs.set(runs.get() + 1);
+        };
+        let scope = ModalScope::try_take(&flag, then).expect("free");
+        assert!(ModalScope::try_take(&flag, || runs.set(100)).is_none(), "a second modal is refused");
+        assert!(flag.get(), "refusing leaves the first scope's guard in place");
+        assert_eq!(runs.get(), 0, "neither has delivered yet");
+        drop(scope);
+        assert_eq!((flag.get(), runs.get()), (false, 1));
+
+        // An early return (here, `?`) ends the scope the same way.
+        let early = || -> Option<()> {
+            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1))?;
+            None?
+        };
+        assert_eq!(early(), None);
+        assert_eq!((flag.get(), runs.get()), (false, 2));
+
+        // Ended without delivering: the guard is freed, the follow-up never runs.
+        ModalScope::try_take(&flag, || runs.set(100)).expect("free").release_without_delivering();
+        assert_eq!((flag.get(), runs.get()), (false, 2));
+    }
+
+    /// A scope left by a panic frees the guard but delivers nothing: no prompt while
+    /// unwinding, and no second panic (an abort) from inside the follow-up.
+    #[test]
+    fn modal_scope_delivers_nothing_while_unwinding() {
+        let flag = Cell::new(false);
+        let runs = Cell::new(0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1)).expect("free");
+            panic!("inside the modal");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!((flag.get(), runs.get()), (false, 0));
+    }
+
+    /// The toolbar menu's choice runs inside its scope, before what waited on the menu
+    /// is delivered (a delivered probe result can open another file under the choice).
+    #[test]
+    fn a_dropdown_choice_runs_before_the_scope_delivers() {
+        let source = include_str!("app.rs");
+        let start = source.find(concat!("fn dropdown_", "command(")).expect("dropdown_command");
+        let body = &source[start..];
+        let body = &body[..body[3..].find("\n    fn ").map_or(body.len(), |e| e + 3)];
+        assert!(body.contains("self.command(cmd)"), "{body}");
+        assert!(!body.contains(concat!("drop(", "modal)")), "the scope must outlive the chosen command");
+    }
+
+    /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
+    /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
+    #[test]
+    fn deferred_work_is_delivered_by_the_scope_only() {
+        let source = include_str!("app.rs");
+        let by_hand = source.matches(concat!("drop(", "busy)")).count();
+        assert_eq!(by_hand, 0, "end the modal by dropping its ModalScope");
+        let calls = source.matches(concat!(".deliver_", "deferred()")).count();
+        // `App::modal`'s follow-up and the folder-probe doorbell (no modal of its own).
+        assert_eq!(calls, 2, "a new deliver_deferred() call: should it be a ModalScope instead?");
+    }
 
     #[test]
     fn banner_keeps_recent_messages() {
@@ -3129,6 +3303,47 @@ mod tests {
         assert_eq!(text.lines().count(), super::SHORTCUT_HELP.len());
     }
 
+    /// B2-7: every accelerator's key has a name, and a key with none is not guessed at.
+    #[test]
+    fn every_accelerator_key_has_a_name() {
+        use super::key_text;
+        for &(vk, ctrl, shift, cmd) in super::ACCELERATORS {
+            let text = key_text(vk, ctrl, shift).unwrap_or_else(|| panic!("vk {vk:#x} (command {cmd}) has no name"));
+            let key = text.rsplit('+').next().filter(|k| !k.is_empty()).unwrap_or("+");
+            assert!(
+                matches!(key, "Enter" | "+" | "-") || key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
+                "vk {vk:#x} named {text:?}"
+            );
+        }
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F3, VK_OEM_COMMA};
+        // F3 is 0x72, which `as u8` used to turn into "r"; VK_OEM_COMMA into "¼".
+        assert_eq!(key_text(VK_F3.0, true, false), None);
+        assert_eq!(key_text(VK_OEM_COMMA.0, true, false), None);
+        assert_eq!(key_text(b'S' as u16, true, true).as_deref(), Some("Ctrl+Shift+S"));
+    }
+
+    /// B2-9: an encoding error names the file too, not only what went wrong with it.
+    #[test]
+    fn a_file_error_names_the_file() {
+        use crate::document::ReadError;
+        let message = r"ファイルを開けませんでした: C:\d\sjis.md";
+        for e in [ReadError::ContainsNul, ReadError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))] {
+            let banner = super::file_error_message(message, &e);
+            assert!(banner.starts_with(message), "{banner}");
+            assert!(banner.contains(&e.to_string()), "{banner}");
+        }
+    }
+
+    /// B2-6: the dialog promises 1 or more, but that promise lives in another module; a 0
+    /// must not panic (debug) or wrap to usize::MAX (release) inside the window procedure.
+    #[test]
+    fn goto_line_zero_is_the_first_line() {
+        let text: Vec<u16> = "a\rb\rc".encode_utf16().collect();
+        assert_eq!(super::goto_target(&text, 0), 0);
+        assert_eq!(super::goto_target(&text, 1), 0);
+        assert_eq!(super::goto_target(&text, 3), 4);
+    }
+
     #[test]
     fn wheel_steps_accumulate_small_deltas() {
         assert_eq!(super::wheel_steps(0, 40), (0, 40));
@@ -3153,6 +3368,15 @@ mod tests {
         };
         assert_eq!(early(), None);
         assert!(!flag.get());
+    }
+
+    /// Once the window is built, `ui` is written back only by `update_ui`, whose closure
+    /// leaves no room for a re-entrant call between the read and the write. The other
+    /// write is `create_window`'s first one.
+    #[test]
+    fn ui_is_written_back_only_by_update_ui() {
+        let writes = include_str!("app.rs").matches(concat!(".ui", ".set(")).count();
+        assert_eq!(writes, 2, "write `ui` through `App::update_ui`, not a get/set pair");
     }
 
     #[test]
