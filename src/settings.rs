@@ -40,6 +40,10 @@ pub mod limits {
     pub const MAX_FONT_FACE_LEN: usize = 31;
     /// The most UTF-16 units a whole font setting (all its candidates) may hold.
     pub const MAX_FONT_FAMILY_LEN: usize = 256;
+    /// How many `settings.broken-*.json` backups are kept; making a new one deletes the
+    /// oldest beyond this, renamed (oversized) ones included, so a file that keeps going
+    /// bad cannot fill `%APPDATA%`.
+    pub const MAX_BACKUPS: usize = 5;
 
     pub fn clamp_font_size(v: f64) -> f64 {
         if v.is_nan() { MIN_FONT_SIZE } else { v.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) }
@@ -504,19 +508,75 @@ const BACKUP_PREFIX: &str = "settings.broken-";
 /// copied or compared: copying gigabytes, and on the next launch comparing them, would
 /// keep the window from appearing, and hold the lock other instances wait on. Renamed
 /// away, it is not found again either.
+///
+/// A new backup (copied or renamed) deletes the oldest beyond `limits::MAX_BACKUPS`.
 fn back_up(path: &Path) -> std::io::Result<PathBuf> {
     use std::io::Seek;
     let mut source = document::open_disk_file(path)?;
     let len = source.metadata()?.len();
-    if len > limits::MAX_FILE_BYTES {
+    let made = if len > limits::MAX_FILE_BYTES {
         drop(source);
-        return move_aside(path);
+        move_aside(path)?
+    } else {
+        if let Some(at) = existing_backup(path, &mut source, len) {
+            return Ok(at);
+        }
+        source.rewind()?;
+        write_backup(path, &mut source)?
+    };
+    prune_backups(&made);
+    Ok(made)
+}
+
+/// Deletes the oldest backups beside `newest` (by the time and counter in their names,
+/// not the file times: a renamed backup keeps the broken file's own) until
+/// `limits::MAX_BACKUPS` remain, `newest` among them. Names `backup_names` does not make
+/// are left alone. A backup that cannot be deleted is logged and kept: it costs disk
+/// space, not a setting.
+fn prune_backups(newest: &Path) {
+    let Some(dir) = newest.parent() else {
+        return;
+    };
+    let mut older: Vec<_> = backups_in(dir).into_iter().filter(|(_, p)| p != newest).collect();
+    older.sort();
+    let excess = (older.len() + 1).saturating_sub(limits::MAX_BACKUPS);
+    for (_, backup) in older.into_iter().take(excess) {
+        if let Err(e) = std::fs::remove_file(&backup) {
+            log::error("settings backup prune", format!("{}: {e}", backup.display()));
+        }
     }
-    if let Some(at) = existing_backup(path, &mut source, len) {
-        return Ok(at);
+}
+
+/// The backup files in `dir`, each with its `backup_order`. A directory that cannot be
+/// listed has none (logged): at worst a backup is not pruned.
+fn backups_in(dir: &Path) -> Vec<((u64, u32), PathBuf)> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::error("settings backup list", &e);
+            return Vec::new();
+        }
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| backup_order(&e.file_name().to_string_lossy()).map(|order| (order, e.path())))
+        .collect()
+}
+
+/// `(seconds, counter)` of a name `backup_names` makes, which sorts oldest first; `None`
+/// for any other name.
+fn backup_order(name: &str) -> Option<(u64, u32)> {
+    let stem = name.strip_prefix(BACKUP_PREFIX)?.strip_suffix(".json")?;
+    let (secs, n) = match stem.split_once('-') {
+        Some((secs, n)) => (secs, n),
+        None => (stem, "1"),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(secs) || !digits(n) {
+        return None;
     }
-    source.rewind()?;
-    write_backup(path, &mut source)
+    Some((secs.parse().ok()?, n.parse().ok()?))
 }
 
 /// A backup beside `path` with the same contents as `source`, if there is one. Errors
@@ -616,9 +676,21 @@ fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// `settings.broken-<time>.json`, then `-2`, `-3`… for backups made within one second.
+/// Numbered on from the newest backup of this second, never into a gap a pruned one left:
+/// names must sort in the order the backups were made, or pruning would keep the wrong
+/// ones.
 fn backup_names(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let secs = unix_seconds();
-    (1..100).map(move |n| {
+    let first = path
+        .parent()
+        .map(backups_in)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|((s, _), _)| *s == secs)
+        .map(|((_, n), _)| n.saturating_add(1))
+        .max()
+        .unwrap_or(1);
+    (first..first.saturating_add(99)).map(move |n| {
         path.with_file_name(if n == 1 {
             format!("{BACKUP_PREFIX}{secs}.json")
         } else {
@@ -1017,6 +1089,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "second");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_newest_backups_are_kept() {
+        let dir = test_dir("backup-cap");
+        let path = dir.join("settings.json");
+        // Not a name back_up makes: never counted or deleted.
+        let unrelated = [dir.join(format!("{BACKUP_PREFIX}notes.json")), dir.join("settings.broken.txt")];
+        for f in &unrelated {
+            std::fs::write(f, "mine").unwrap();
+        }
+        // An older backup from an earlier run, set aside by renaming (a big file).
+        let old = dir.join(format!("{BACKUP_PREFIX}1000.json"));
+        std::fs::write(&old, "old").unwrap();
+        let mut made = Vec::new();
+        for i in 0..limits::MAX_BACKUPS + 2 {
+            std::fs::write(&path, format!("broken {i}")).unwrap();
+            made.push(back_up(&path).unwrap());
+        }
+        let left = backups(&dir).len() - 1; // `backups` lists the unrelated `…-notes.json` too
+        assert_eq!(left, limits::MAX_BACKUPS);
+        assert!(!old.exists(), "the oldest goes first");
+        // The newest MAX_BACKUPS are the ones kept, with their contents.
+        for (i, b) in made.iter().enumerate() {
+            let kept = i + limits::MAX_BACKUPS >= made.len();
+            assert_eq!(b.exists(), kept, "{}", b.display());
+            if kept {
+                assert_eq!(std::fs::read_to_string(b).unwrap(), format!("broken {i}"));
+            }
+        }
+        for f in &unrelated {
+            assert_eq!(std::fs::read_to_string(f).unwrap(), "mine");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backup_names_sort_oldest_first() {
+        assert_eq!(backup_order("settings.broken-1700000000.json"), Some((1700000000, 1)));
+        assert_eq!(backup_order("settings.broken-1700000000-12.json"), Some((1700000000, 12)));
+        assert!(backup_order("settings.broken-1700000000-2.json") > backup_order("settings.broken-1700000000.json"));
+        assert!(backup_order("settings.broken-999.json") < backup_order("settings.broken-1000.json"));
+        for other in
+            ["settings.broken-notes.json", "settings.json", "settings.broken-1-x.json", "settings.broken-.json"]
+        {
+            assert_eq!(backup_order(other), None, "{other}");
+        }
     }
 
     #[test]
