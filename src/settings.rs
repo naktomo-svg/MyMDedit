@@ -220,15 +220,15 @@ impl SettingsStore {
     /// version does not know: they are ignored and gone after the next save
     /// (docs/spec.md, 設定の読み込み).
     pub fn load() -> Self {
-        Self::open(std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("MyMDedit").join("settings.json")))
+        Self::with_lock(
+            std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("MyMDedit").join("settings.json")),
+            HSTRING::from(LOCK_NAME),
+        )
     }
 
-    pub fn open(path: Option<PathBuf>) -> Self {
-        Self::with_lock(path, HSTRING::from(LOCK_NAME))
-    }
-
-    /// `open`, serialized by the mutex `lock_name` (tests use their own, so holding one
-    /// does not stall the others).
+    /// The store for `path`, serialized by the mutex `lock_name`. Only `load` passes the
+    /// real `LOCK_NAME`; tests use one of their own (`tests::open`), so they neither stall
+    /// nor are stalled by a running MyMDedit or each other.
     fn with_lock(path: Option<PathBuf>, lock_name: HSTRING) -> Self {
         let mut store = Self {
             path: path.clone(),
@@ -704,12 +704,24 @@ mod tests {
         dir
     }
 
+    /// The store for `path`, under a lock named after `path` rather than the real
+    /// `LOCK_NAME`: stores opened on one file (the multi-instance tests) still share a
+    /// lock, but no test waits on, or holds up, a running MyMDedit or another test.
+    fn open(path: Option<PathBuf>) -> SettingsStore {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        path.hash(&mut h);
+        let name = format!("Local\\MyMDedit.Settings.test-{}-{:016x}", std::process::id(), h.finish());
+        assert_ne!(name, LOCK_NAME);
+        SettingsStore::with_lock(path, HSTRING::from(name))
+    }
+
     #[test]
     fn broken_file_is_backed_up_before_it_can_be_overwritten() {
         let dir = test_dir("broken");
         let path = dir.join("settings.json");
         std::fs::write(&path, "{\"theme\": \"Dark\",}").unwrap();
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         assert!(store.take_load_warning().is_some_and(|w| w.contains("settings.broken-")));
         assert!(store.update(|_| {}).is_ok());
         let backups: Vec<_> = std::fs::read_dir(&dir)
@@ -727,7 +739,7 @@ mod tests {
         let dir = test_dir("oversized");
         let path = dir.join("settings.json");
         std::fs::write(&path, vec![b' '; limits::MAX_FILE_BYTES as usize + 1]).unwrap();
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         assert!(store.take_load_warning().is_some_and(|w| w.contains("settings.broken-")));
         assert_eq!(store.current(), &AppSettings::default());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -752,7 +764,7 @@ mod tests {
         let dir = test_dir("utf8");
         let path = dir.join("settings.json");
         std::fs::write(&path, b"{\"editor_font_family\": \"\xFF\"}").unwrap();
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         assert!(store.take_load_warning().is_some());
         assert_eq!(store.current().editor_font_family, AppSettings::default().editor_font_family);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -773,11 +785,11 @@ mod tests {
     fn two_instances_keep_each_others_changes() {
         let dir = test_dir("rmw");
         let path = dir.join("settings.json");
-        let mut a = SettingsStore::open(Some(path.clone()));
-        let mut b = SettingsStore::open(Some(path.clone()));
+        let mut a = open(Some(path.clone()));
+        let mut b = open(Some(path.clone()));
         assert!(a.update(|s| s.theme = Theme::Dark).is_ok());
         assert!(b.update(|s| s.recent_folders = vec!["C:\\x".into()]).is_ok());
-        let reloaded = SettingsStore::open(Some(path));
+        let reloaded = open(Some(path));
         assert_eq!(reloaded.current().theme, Theme::Dark);
         assert_eq!(reloaded.current().recent_folders, vec!["C:\\x"]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -796,12 +808,12 @@ mod tests {
     fn update_keeps_what_another_writer_left_in_a_partly_bad_file() {
         let dir = test_dir("partial-update");
         let path = dir.join("settings.json");
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         assert_eq!(store.update(|s| s.theme = Theme::Dark).unwrap(), None);
         // Hand-edited (or written by another version) after startup.
         std::fs::write(&path, r#"{"theme": "dark", "editor_font_size": 20}"#).unwrap();
         let notice = store.update(|s| s.recent_folders = vec!["C:\\x".into()]).unwrap();
-        let reloaded = SettingsStore::open(Some(path.clone()));
+        let reloaded = open(Some(path.clone()));
         assert_eq!(reloaded.current().editor_font_size, 20.0);
         assert_eq!(reloaded.current().recent_folders, vec!["C:\\x"]);
         // The field that could not be read keeps what this instance had, not the default.
@@ -821,14 +833,14 @@ mod tests {
     fn update_backs_up_a_file_broken_after_startup() {
         let dir = test_dir("broken-update");
         let path = dir.join("settings.json");
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         std::fs::write(&path, "{\"theme\": \"Dark\",}").unwrap();
         let notice = store.update(|s| s.theme = Theme::Light).unwrap();
         let names = backups(&dir);
         assert_eq!(names.len(), 1);
         assert!(notice.is_some_and(|n| n.contains(&names[0])));
         assert_eq!(std::fs::read_to_string(dir.join(&names[0])).unwrap(), "{\"theme\": \"Dark\",}");
-        assert_eq!(SettingsStore::open(Some(path)).current().theme, Theme::Light);
+        assert_eq!(open(Some(path)).current().theme, Theme::Light);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -859,14 +871,14 @@ mod tests {
         let dir = test_dir("relaunch");
         let path = dir.join("settings.json");
         std::fs::write(&path, "{\"theme\": \"Dark\",}").unwrap();
-        let first = SettingsStore::open(Some(path.clone())).take_load_warning().unwrap();
+        let first = open(Some(path.clone())).take_load_warning().unwrap();
         // The next launch (a new store, nothing remembered in memory) finds the same file.
-        let second = SettingsStore::open(Some(path.clone())).take_load_warning().unwrap();
+        let second = open(Some(path.clone())).take_load_warning().unwrap();
         assert_eq!(backups(&dir).len(), 1);
         assert_eq!(first, second, "the warning points at the backup that already exists");
         // A file broken differently still gets its own backup.
         std::fs::write(&path, "{\"theme\": \"Light\",}").unwrap();
-        SettingsStore::open(Some(path.clone()));
+        open(Some(path.clone()));
         assert_eq!(backups(&dir).len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -878,19 +890,19 @@ mod tests {
         let mut big = vec![b' '; limits::MAX_FILE_BYTES as usize * 3];
         big.extend_from_slice(b"tail");
         std::fs::write(&path, &big).unwrap();
-        let warning = SettingsStore::open(Some(path.clone())).take_load_warning().unwrap();
+        let warning = open(Some(path.clone())).take_load_warning().unwrap();
         let names = backups(&dir);
         assert_eq!(names.len(), 1);
         assert!(warning.contains(&names[0]), "{warning}");
         // Renamed rather than copied: nothing is left to compare against on the next launch.
         assert!(!path.exists());
         assert!(std::fs::read(dir.join(&names[0])).unwrap() == big);
-        let mut again = SettingsStore::open(Some(path.clone()));
+        let mut again = open(Some(path.clone()));
         assert_eq!(again.take_load_warning(), None);
         assert_eq!(backups(&dir).len(), 1);
         // The next save starts a fresh file beside the backup.
         assert_eq!(again.update(|s| s.theme = Theme::Dark).unwrap(), None);
-        assert_eq!(SettingsStore::open(Some(path)).current().theme, Theme::Dark);
+        assert_eq!(open(Some(path)).current().theme, Theme::Dark);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -898,7 +910,7 @@ mod tests {
     fn an_oversized_file_is_moved_aside_on_update_too() {
         let dir = test_dir("oversized-update");
         let path = dir.join("settings.json");
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         let big = vec![b' '; limits::MAX_FILE_BYTES as usize + 1];
         std::fs::write(&path, &big).unwrap();
         let notice = store.update(|s| s.theme = Theme::Dark).unwrap().expect("the backup is reported");
@@ -906,7 +918,7 @@ mod tests {
         assert_eq!(names.len(), 1);
         assert!(notice.contains(&names[0]), "{notice}");
         assert!(std::fs::read(dir.join(&names[0])).unwrap() == big);
-        assert_eq!(SettingsStore::open(Some(path)).current().theme, Theme::Dark);
+        assert_eq!(open(Some(path)).current().theme, Theme::Dark);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -919,13 +931,13 @@ mod tests {
         // Opened with no sharing: the startup read fails as it would under another
         // program's lock.
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         assert!(store.take_load_warning().is_some());
         assert_eq!(store.current(), &AppSettings::default());
         drop(held);
         assert_eq!(store.update(|s| s.theme = Theme::Dark).unwrap(), None);
         // Built on the file, not on the defaults this instance started with.
-        let reloaded = SettingsStore::open(Some(path));
+        let reloaded = open(Some(path));
         assert_eq!(reloaded.current().theme, Theme::Dark);
         assert_eq!(reloaded.current().editor_font_size, 20.0);
         assert!(reloaded.current().table_row_striping);
@@ -942,7 +954,7 @@ mod tests {
         let original = r#"{"editor_font_size": 20}"#;
         std::fs::write(&path, original).unwrap();
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         assert!(store.take_load_warning().is_some());
         assert!(store.update(|s| s.theme = Theme::Dark).is_err());
         // The screen keeps the change; the file we never saw is not replaced.
@@ -963,7 +975,7 @@ mod tests {
         // Read and write sharing but no FILE_SHARE_DELETE: the rename must fail.
         const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
         let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).open(&path).unwrap();
-        let mut store = SettingsStore::open(Some(path.clone()));
+        let mut store = open(Some(path.clone()));
         assert!(store.take_load_warning().is_some_and(|w| w.contains("退避できなかった")));
         assert!(store.update(|s| s.theme = Theme::Dark).is_err());
         assert!(std::fs::read(&path).unwrap() == big);
@@ -972,7 +984,7 @@ mod tests {
         // Once it can be moved, the next save does so and writes.
         assert!(store.update(|s| s.theme = Theme::Light).unwrap().is_some());
         assert_eq!(backups(&dir).len(), 1);
-        assert_eq!(SettingsStore::open(Some(path)).current().theme, Theme::Light);
+        assert_eq!(open(Some(path)).current().theme, Theme::Light);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1013,7 +1025,7 @@ mod tests {
         assert!(first.as_deref().is_some_and(|n| n.contains("仕組み") && !n.contains("待ち切れ")), "{first:?}");
         // Written all the same, and not said again on every save.
         assert_eq!(store.update(|s| s.theme = Theme::Light).unwrap(), None);
-        assert_eq!(SettingsStore::open(Some(path)).current().theme, Theme::Light);
+        assert_eq!(open(Some(path)).current().theme, Theme::Light);
         unsafe { CloseHandle(event) }.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1031,7 +1043,7 @@ mod tests {
                     std::thread::Builder::new()
                         .spawn(move || {
                             start.wait();
-                            SettingsStore::open(Some(path)).take_load_warning()
+                            open(Some(path)).take_load_warning()
                         })
                         .unwrap()
                 })
@@ -1067,7 +1079,7 @@ mod tests {
         holder.join().unwrap();
         // Written all the same, and the caller is told it was not serialized.
         assert!(notice.as_deref().is_some_and(|n| n.contains("待ち切れ")), "{notice:?}");
-        assert_eq!(SettingsStore::open(Some(path)).current().theme, Theme::Dark);
+        assert_eq!(open(Some(path)).current().theme, Theme::Dark);
         // Once the lock is free again, a save has nothing to report.
         assert_eq!(store.update(|s| s.theme = Theme::Light).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1075,7 +1087,7 @@ mod tests {
 
     #[test]
     fn update_sanitizes_even_when_nothing_is_written() {
-        let mut store = SettingsStore::open(None);
+        let mut store = open(None);
         assert!(store.update(|s| s.editor_font_size = 999.0).is_err());
         assert_eq!(store.current().editor_font_size, limits::MAX_FONT_SIZE);
     }
