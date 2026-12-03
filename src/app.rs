@@ -334,7 +334,6 @@ pub struct State {
     settings: SettingsStore,
     /// What the error banner shows, oldest first.
     errors: Vec<String>,
-    palette: Palette,
     html: String,
     /// What the preview's copy buttons copy, by index, and the token their links carry
     /// (`render::parse_copy_link`).
@@ -655,6 +654,10 @@ impl Drop for SuppressDirty<'_> {
 
 pub struct App {
     ui: Cell<Ui>,
+    /// The current theme's colors. A `Cell`, not part of `state`: `main_proc` reads it for
+    /// every message (the menu bar's painting), and a `state` borrow there would panic on
+    /// any message that arrives while `state` is mutably borrowed.
+    palette: Cell<Palette>,
     state: RefCell<State>,
     pub preview: RefCell<Preview>,
     /// Set while the app itself replaces the text, so the change is not "dirty".
@@ -729,12 +732,12 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
     let (disk_tx, disk_rx) = std::sync::mpsc::channel();
     let app = Rc::new(App {
         ui: Cell::new(Ui::default()),
+        palette: Cell::new(Palette::new(dark)),
         state: RefCell::new(State {
             doc: DocState::default(),
             zoom: 100,
             settings,
             errors: Vec::new(),
-            palette: Palette::new(dark),
             html: String::new(),
             code_blocks: Vec::new(),
             copy_token: 0,
@@ -856,6 +859,16 @@ impl App {
 
     fn hwnd(&self) -> HWND {
         self.ui.get().hwnd
+    }
+
+    /// The only way `ui` changes after the window is built. `f` gets the current value
+    /// and nothing can run between the read and the write back, so a field another path
+    /// changed in the meantime (the find dialog's handle, cleared by FR_DIALOGTERM) is
+    /// never overwritten with a stale copy. `f` must not call into `App` or Win32.
+    fn update_ui(&self, f: impl FnOnce(&mut Ui)) {
+        let mut ui = self.ui.get();
+        f(&mut ui);
+        self.ui.set(ui);
     }
 
     pub fn main_hwnd(&self) -> HWND {
@@ -1113,17 +1126,17 @@ impl App {
     }
 
     fn create_fonts(&self) {
-        let mut ui = self.ui.get();
-        let old = ui.fonts;
+        let dpi = self.ui.get().dpi;
         let icon_face = self.state.borrow().icon_face;
-        ui.fonts = Fonts {
-            ui: win::message_font(ui.dpi, false),
-            bold: win::message_font(ui.dpi, true),
-            icon: win::font(icon_face, scale(16, ui.dpi), false),
-            icon_small: win::font(icon_face, scale(10, ui.dpi), false),
-            menu: win::menu_font(ui.dpi),
+        let fonts = Fonts {
+            ui: win::message_font(dpi, false),
+            bold: win::message_font(dpi, true),
+            icon: win::font(icon_face, scale(16, dpi), false),
+            icon_small: win::font(icon_face, scale(10, dpi), false),
+            menu: win::menu_font(dpi),
         };
-        self.ui.set(ui);
+        let mut old = Fonts::default();
+        self.update_ui(|ui| old = std::mem::replace(&mut ui.fonts, fonts));
         for f in [old.ui, old.bold, old.icon, old.icon_small, old.menu] {
             win::delete_font(f);
         }
@@ -1144,7 +1157,7 @@ impl App {
         let ui = self.ui.get();
         let dark = is_dark(self.state.borrow().settings.current().theme);
         let palette = Palette::new(dark);
-        self.state.borrow_mut().palette = palette;
+        self.palette.set(palette);
         theme::set_app_dark_mode(dark);
         theme::allow_dark_for_window(ui.hwnd, dark);
         theme::set_title_bar_dark(ui.hwnd, dark);
@@ -1170,7 +1183,7 @@ impl App {
             (
                 dialogs::resolve_font(&s.editor_font_family, &st.installed_fonts, "Consolas"),
                 s.editor_font_size,
-                st.palette.editor_text,
+                self.palette.get().editor_text,
             )
         };
         let _suppress = self.suppress_dirty();
@@ -1262,11 +1275,11 @@ impl App {
     fn paint(&self) {
         let ui = self.ui.get();
         let s = |v: i32| scale(v, ui.dpi);
-        let (layout, palette, error, footer_texts) = {
+        let palette = self.palette.get();
+        let (layout, error, footer_texts) = {
             let st = self.state.borrow();
             (
                 st.layout,
-                st.palette,
                 (!st.errors.is_empty()).then(|| st.errors.join("\n")),
                 [
                     format!("行: {}", group_thousands(st.lines)),
@@ -1348,7 +1361,7 @@ impl App {
 
     fn draw_button(&self, dis: &DRAWITEMSTRUCT) {
         let ui = self.ui.get();
-        let palette = self.state.borrow().palette;
+        let palette = self.palette.get();
         let hovered = self.hovered.get() == dis.hwndItem;
         let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
         let is_error_close = dis.CtlID == ID_ERROR_CLOSE as u32;
@@ -1695,10 +1708,11 @@ impl App {
     }
 
     fn open_settings(&self) {
-        let (current, fonts, palette) = {
+        let (current, fonts) = {
             let st = self.state.borrow();
-            (st.settings.current().clone(), st.installed_fonts.clone(), st.palette)
+            (st.settings.current().clone(), st.installed_fonts.clone())
         };
+        let palette = self.palette.get();
         let fonts = if fonts.is_empty() { vec!["Segoe UI".into(), "Consolas".into()] } else { fonts };
         let edits = match settings_dialog::show(
             self.hwnd(),
@@ -2381,7 +2395,7 @@ impl App {
             return;
         };
         let current = md_ops::line_index_at(&text, start) + 1;
-        let palette = self.state.borrow().palette;
+        let palette = self.palette.get();
         match goto_dialog::show(self.hwnd(), current, line_endings::count_lines(&text), palette) {
             Ok(Some(line)) => self.select_and_reveal(md_ops::line_start_of(&text, line - 1), 0),
             Ok(None) => {}
@@ -2506,9 +2520,7 @@ impl App {
             }
             // Forget it now: should the new dialog fail, a dead handle left here would be
             // "focused" by every later Ctrl+F instead of a new one being made.
-            let mut ui = self.ui.get();
-            ui.find_dialog = HWND::default();
-            self.ui.set(ui);
+            self.update_ui(|ui| ui.find_dialog = HWND::default());
         }
         // Never a reference to FindData: the dialog writes through the pointers handed to
         // it below for as long as it is open, and a `&mut` they were derived from would be
@@ -2560,9 +2572,7 @@ impl App {
             return;
         }
         self.state.borrow_mut().find_is_replace = replace;
-        let mut ui = self.ui.get();
-        ui.find_dialog = dialog;
-        self.ui.set(ui);
+        self.update_ui(|ui| ui.find_dialog = dialog);
     }
 
     fn find_message_box(&self, text: &str) {
@@ -2588,9 +2598,7 @@ impl App {
             ((*data).fr.Flags, cut(&find), cut(&replace))
         };
         if flags.contains(FR_DIALOGTERM) {
-            let mut ui = self.ui.get();
-            ui.find_dialog = HWND::default();
-            self.ui.set(ui);
+            self.update_ui(|ui| ui.find_dialog = HWND::default());
             return;
         }
         // The find dialog is modeless and its own top-level window, so a modal of ours
@@ -2753,9 +2761,8 @@ impl App {
     }
 
     fn on_dpi_changed(&self, dpi: u32, suggested: &RECT) {
-        let mut ui = self.ui.get();
-        ui.dpi = dpi;
-        self.ui.set(ui);
+        self.update_ui(|ui| ui.dpi = dpi);
+        let ui = self.ui.get();
         self.create_fonts();
         send(ui.tooltip, TTM_SETMAXTIPWIDTH, 0, tooltip_width(dpi));
         unsafe {
@@ -2784,8 +2791,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    let palette = app.state.borrow().palette;
-    if let Some(r) = theme::handle_menu_bar_message(hwnd, msg, wparam, lparam, &palette, app.ui.get().fonts.menu) {
+    // Nothing here may borrow `state`: this runs for every message, including one that
+    // arrives while `state` is mutably borrowed further up the stack.
+    if let Some(r) =
+        theme::handle_menu_bar_message(hwnd, msg, wparam, lparam, &app.palette.get(), app.ui.get().fonts.menu)
+    {
         return r;
     }
     if msg == app.find_message.get() && msg != 0 {
@@ -3153,6 +3163,15 @@ mod tests {
         };
         assert_eq!(early(), None);
         assert!(!flag.get());
+    }
+
+    /// Once the window is built, `ui` is written back only by `update_ui`, whose closure
+    /// leaves no room for a re-entrant call between the read and the write. The other
+    /// write is `create_window`'s first one.
+    #[test]
+    fn ui_is_written_back_only_by_update_ui() {
+        let writes = include_str!("app.rs").matches(concat!(".ui", ".set(")).count();
+        assert_eq!(writes, 2, "write `ui` through `App::update_ui`, not a get/set pair");
     }
 
     #[test]
