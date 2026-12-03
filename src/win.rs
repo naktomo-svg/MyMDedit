@@ -40,14 +40,21 @@ pub const ID_CANCEL: i32 = IDCANCEL.0;
 /// that outlived a failed `DestroyWindow` then falls through to `DefWindowProc` instead
 /// of reading freed memory. The pointer is only cleared while it is still ours, so a
 /// handle reused by another window after a real destroy is left alone.
+///
+/// The state is held as the pointer `Box::into_non_null` gave, not as a `Box`: moving or
+/// reborrowing a `Box` asserts unique access, which would invalidate the copy of the
+/// pointer the window procedure reads. Everything, here and there, only ever reads it
+/// shared (`&T`).
 pub struct WindowData<T> {
     hwnd: HWND,
-    data: Box<T>,
+    data: std::ptr::NonNull<T>,
 }
 
 impl<T> WindowData<T> {
     pub fn attach(hwnd: HWND, data: Box<T>) -> Self {
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*data as *const T as isize) };
+        // Non-null, aligned and live until Drop turns it back into the Box.
+        let data = Box::into_non_null(data);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data.as_ptr() as isize) };
         Self { hwnd, data }
     }
 }
@@ -55,19 +62,21 @@ impl<T> WindowData<T> {
 impl<T> std::ops::Deref for WindowData<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.data
+        // Live until Drop, and only ever shared.
+        unsafe { self.data.as_ref() }
     }
 }
 
 impl<T> Drop for WindowData<T> {
     fn drop(&mut self) {
-        let ours = &*self.data as *const T as isize;
+        let ours = self.data.as_ptr() as isize;
         unsafe {
             if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == ours {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             }
+            // Freed only now, with no window pointing at it.
+            drop(Box::from_raw(self.data.as_ptr()));
         }
-        // `data` is freed after this, with no window pointing at it.
     }
 }
 
