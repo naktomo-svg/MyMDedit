@@ -48,15 +48,25 @@ pub fn tag_names(html: &str) -> Vec<String> {
 pub const FETCHING: [&str; 10] =
     ["base", "embed", "fencedframe", "frame", "frameset", "iframe", "link", "meta", "object", "portal"];
 
-/// `{` that open a CSS block: those outside quoted strings.
+/// `{` that open a CSS block: those outside quoted strings and `/* */` comments. A quote
+/// or brace inside a comment would otherwise flip the string state or miscount, and the
+/// template does hold comments.
 pub fn css_blocks(css: &str) -> usize {
-    let (mut count, mut quote, mut escaped) = (0, None, false);
-    for c in css.chars() {
+    let (mut count, mut quote, mut escaped, mut comment) = (0, None, false, false);
+    let mut chars = css.chars().peekable();
+    while let Some(c) = chars.next() {
+        if comment {
+            if c == '*' && chars.next_if_eq(&'/').is_some() {
+                comment = false;
+            }
+            continue;
+        }
         match quote {
             Some(_) if escaped => escaped = false,
             Some(_) if c == '\\' => escaped = true,
             Some(q) if c == q => quote = None,
             Some(_) => {}
+            None if c == '/' && chars.next_if_eq(&'*').is_some() => comment = true,
             None if c == '"' || c == '\'' => quote = Some(c),
             None if c == '{' => count += 1,
             None => {}
@@ -174,6 +184,21 @@ pub fn only_the_color_rule_differs(html: &str, without_color: &str, accepted: Op
     }
 }
 
+/// Whether a page rendered with `settings` (its background color left out) has as many
+/// CSS rules as the default settings give, with only the fields whose job is to choose
+/// rules (theme, table styling) taken over. Comparing against a page rendered from
+/// `settings` itself cannot see a rule that any other field adds: that page has it too.
+/// A field added later that legitimately adds a rule has to be taken over here.
+pub fn adds_no_rule(html_without_color: &str, settings: &settings::AppSettings) -> bool {
+    let fixed = settings::AppSettings {
+        theme: settings.theme,
+        table_header_gray_background: settings.table_header_gray_background,
+        table_row_striping: settings.table_row_striping,
+        ..Default::default()
+    };
+    css_blocks(html_without_color) == css_blocks(&render::to_html_document("x", &fixed, 0).html)
+}
+
 /// The heading level the md_ops target passes to `set_heading`, from the byte whose bit 0
 /// already picks how the text is read. Taken from a byte the operation choice does not
 /// use: derived from the operation byte, only levels 0, 2, 3 and 5 could ever come up.
@@ -194,6 +219,11 @@ mod tests {
         assert!(!is_contained_font_family("\"a\nb\""));
         assert!(is_contained_font_family("\"Segoe UI\", sans-serif, \"a\\\"{\""));
         assert_eq!(css_blocks("a { x: \"{\" } b{}"), 2);
+        // A comment's quote or brace is neither a string nor a block; a quoted "/*" is no comment.
+        assert_eq!(css_blocks("/* it's { */ a{} b{}"), 2);
+        assert_eq!(css_blocks("a{} /* \" */ b{} /* { */ c{}"), 3);
+        assert_eq!(css_blocks("a { x: \"/*\" } b{}"), 2);
+        assert_eq!(css_blocks("/* unclosed { a{}"), 0);
         assert!(is_strict_hex_color("#1e1E1e") && is_strict_hex_color("#fff"));
         assert!(!is_strict_hex_color("#ffff") && !is_strict_hex_color("red") && !is_strict_hex_color("#fff;x:y"));
         assert!(!is_strict_hex_color("#ｆｆｆ"), "full-width digits are not hex");
@@ -228,6 +258,28 @@ mod tests {
         assert!(!only_the_color_rule_differs(&smuggled, &base, None));
         let rule_and_more = format!("{}x", page(Some("#123456")));
         assert!(!only_the_color_rule_differs(&rule_and_more, &base, Some("#123456")));
+
+        // A rule added by a field other than the color lands in the page compared against
+        // too (it is rendered from the same settings), so only a baseline built without
+        // the input can see it.
+        let defaults = settings::AppSettings::default();
+        let injected = base.replacen("font-size: 15px; }", "font-size: 15px; } body { display: none; }", 1);
+        assert_ne!(injected, base);
+        assert!(only_the_color_rule_differs(&injected, &injected, None), "invisible against itself");
+        assert!(!adds_no_rule(&injected, &defaults));
+        for theme in [settings::Theme::System, settings::Theme::Light, settings::Theme::Dark] {
+            for (gray, striping) in [(false, false), (true, false), (false, true), (true, true)] {
+                let s = settings::AppSettings {
+                    theme,
+                    table_header_gray_background: gray,
+                    table_row_striping: striping,
+                    preview_font_family: "\"a\"; } b { x".into(),
+                    preview_font_size: 99.0,
+                    ..Default::default()
+                };
+                assert!(adds_no_rule(&render::to_html_document("x", &s, 0).html, &s), "{theme:?} {gray} {striping}");
+            }
+        }
     }
 
     /// `reference_is_match_at`'s word test reads at most two units beside the match; it
