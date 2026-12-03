@@ -598,6 +598,14 @@ fn refuse(dlg: HWND, error: &FieldError) {
     }
 }
 
+/// The custom colors to save once the color dialog closed, if any: only when it was shown
+/// (`shown`: `choose_color` answered `Ok`, for OK and キャンセル alike) and left the palette
+/// different. Anything else would be a settings write — up to the lock wait on the UI
+/// thread, and a second error after "could not open" — that changes nothing.
+fn custom_colors_to_persist(before: &CustomColors, after: &CustomColors, shown: bool) -> Option<Vec<String>> {
+    (shown && before != after).then(|| custom_colors_to_save(after))
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const DlgState;
     if ptr.is_null() {
@@ -622,12 +630,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = EnableWindow(item(hwnd, IDC_BG_BUTTON), checked(hwnd, IDC_BG_CHECK));
                 },
                 IDC_BG_BUTTON => {
-                    let mut custom = *state.custom.borrow();
+                    let before = *state.custom.borrow();
+                    let mut custom = before;
                     let chosen = choose_color(hwnd, state.bg_color.get(), &mut custom);
                     *state.custom.borrow_mut() = custom;
-                    // Persisted the moment the color dialog closes, whatever the outcome
-                    // of this dialog — matching the native dialog keeping its palette.
-                    (state.on_custom_colors)(custom_colors_to_save(&custom));
+                    // Persisted the moment the color dialog closes, OK or キャンセル and
+                    // whatever the outcome of this dialog — matching the native dialog
+                    // keeping its palette; but only when the palette changed.
+                    if let Some(colors) = custom_colors_to_persist(&before, &custom, chosen.is_ok()) {
+                        (state.on_custom_colors)(colors);
+                    }
                     let chosen = match chosen {
                         Ok(c) => c,
                         Err(e) => {
@@ -775,6 +787,17 @@ mod tests {
         assert!(edits.table_striping);
         assert_eq!(raw("abc", "a{").read().err().map(|e| e.id), Some(IDC_EDITOR_SIZE));
         assert_eq!(raw("12", "a{").read().err().map(|e| e.id), Some(IDC_PREVIEW_FONT));
+    }
+
+    #[test]
+    fn custom_colors_are_saved_only_when_changed_by_a_dialog_that_was_shown() {
+        let before = custom_color_slots(&["#112233".to_string()]);
+        let mut after = before;
+        assert_eq!(custom_colors_to_persist(&before, &after, true), None, "closed without a change");
+        after[1] = crate::win::rgb(1, 2, 3);
+        assert_eq!(custom_colors_to_persist(&before, &after, false), None, "the dialog could not be opened");
+        let saved = custom_colors_to_persist(&before, &after, true).expect("changed, OK or キャンセル");
+        assert_eq!(saved, custom_colors_to_save(&after));
     }
 
     #[test]
