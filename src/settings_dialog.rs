@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, FrameRect, HBRUSH, HDC, HFONT, HGDIOBJ,
     PAINTSTRUCT, SetBkColor, SetTextColor,
@@ -15,7 +15,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{HRESULT, PCWSTR, w};
 
 use crate::dialogs::{
     CustomColors, choose_color, custom_color_slots, custom_colors_to_save, format_hex_color, parse_hex_color,
@@ -23,11 +23,13 @@ use crate::dialogs::{
 use crate::log;
 use crate::settings::{AppSettings, Theme, limits};
 use crate::theme::{Palette, fill, set_control_theme};
-use crate::win::{message_font, pcwstr, scale, send, wide, window_text};
+use crate::win::{
+    DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, pcwstr, scale, send, wide, window_text,
+};
 
+/// The crate defines this only under `Win32_System_SystemServices`, a feature enabled for
+/// nothing else.
 const SS_OWNERDRAW: u32 = 0x000D;
-const IDOK_: i32 = 1;
-const IDCANCEL_: i32 = 2;
 const IDC_THEME: i32 = 10;
 const IDC_EDITOR_FONT: i32 = 11;
 const IDC_EDITOR_SIZE: i32 = 12;
@@ -165,21 +167,29 @@ pub fn show(
             hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
             ..Default::default()
         };
-        RegisterClassW(&wc); // A second registration fails harmlessly.
+        // Registered on first use; every later call fails with "already exists", which is
+        // fine. Any other failure is the real reason CreateWindowExW would then fail with.
+        if RegisterClassW(&wc) == 0 {
+            let e = windows::core::Error::from_thread();
+            if e.code() != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0) {
+                log::error("SettingsDialog RegisterClassW", &e);
+                return Err(e);
+            }
+        }
 
-        let client = RECT { left: 0, top: 0, right: s(420), bottom: s(560) };
-        let mut outer = client;
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
-        crate::log::if_err("AdjustWindowRectExForDpi", AdjustWindowRectExForDpi(&mut outer, style, false, ex, dpi));
+        let mut outer = RECT { left: 0, top: 0, right: s(420), bottom: s(560) };
+        crate::log::if_err(
+            "AdjustWindowRectExForDpi",
+            AdjustWindowRectExForDpi(&mut outer, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
+        );
         let (w, h) = (outer.right - outer.left, outer.bottom - outer.top);
         let (x, y) = crate::win::centered_over(owner, w, h);
 
         CreateWindowExW(
-            ex,
+            DIALOG_EX_STYLE,
             w!("MyMDeditSettingsDialog"),
             w!("設定"),
-            style,
+            DIALOG_STYLE,
             x,
             y,
             w,
@@ -190,7 +200,8 @@ pub fn show(
             None,
         )?
     };
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*state as *const DlgState as isize) };
+    // Cleared again before the state is freed, on every way out of this function.
+    let state = WindowData::attach(hwnd, state);
     crate::theme::set_title_bar_dark(hwnd, palette.dark);
 
     // ---- controls ----
@@ -382,13 +393,13 @@ pub fn show(
     send(stripe, BM_SETCHECK, current.table_row_striping as usize, 0);
     y += 26 + 22;
 
-    let ok = make(w!("BUTTON"), "保存", tab | BS_DEFPUSHBUTTON as u32, 0, IDOK_, left + full - 200, y, 96, 30, ui_font);
+    let ok = make(w!("BUTTON"), "保存", tab | BS_DEFPUSHBUTTON as u32, 0, ID_OK, left + full - 200, y, 96, 30, ui_font);
     let cancel = make(
         w!("BUTTON"),
         "キャンセル",
         tab | BS_PUSHBUTTON as u32,
         0,
-        IDCANCEL_,
+        ID_CANCEL,
         left + full - 96,
         y,
         96,
@@ -429,13 +440,7 @@ pub fn show(
         let mut rc = RECT { left: 0, top: 0, right: s(420), bottom: s(y) };
         crate::log::if_err(
             "AdjustWindowRectExForDpi",
-            AdjustWindowRectExForDpi(
-                &mut rc,
-                WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                false,
-                WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
-                dpi,
-            ),
+            AdjustWindowRectExForDpi(&mut rc, DIALOG_STYLE, false, DIALOG_EX_STYLE, dpi),
         );
         crate::log::if_err(
             "SetWindowPos",
@@ -508,11 +513,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             match id {
-                IDOK_ => {
+                ID_OK => {
                     *state.result.borrow_mut() = Some(collect(hwnd, state));
                     state.done.set(true);
                 }
-                IDCANCEL_ => state.done.set(true),
+                ID_CANCEL => state.done.set(true),
                 IDC_BG_CHECK => unsafe {
                     let _ = EnableWindow(item(hwnd, IDC_BG_BUTTON), checked(hwnd, IDC_BG_CHECK));
                 },
@@ -547,7 +552,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | IDOK_ as isize),
+        DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | ID_OK as isize),
         WM_CLOSE => {
             state.done.set(true);
             LRESULT(0)
