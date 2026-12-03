@@ -778,7 +778,12 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         app.report_error("SettingsStore.load", &warning, None);
     }
 
-    app.load_content(SAMPLE_CONTENT);
+    app.load_document(
+        SAMPLE_CONTENT,
+        (None, DocumentFormat::default(), None),
+        "Startup",
+        "サンプル文書を表示できませんでした。",
+    );
     if let Some(path) = launch_file {
         // Falls back to the sample document (with the error banner) if unreadable.
         app.open_path(&path);
@@ -880,7 +885,11 @@ impl App {
                 lpszClassName: class,
                 ..Default::default()
             };
-            RegisterClassExW(&wc);
+            // Unchecked, a failure here surfaced as CreateWindowExW's "class not found"
+            // (1407), hiding the real cause.
+            if RegisterClassExW(&wc) == 0 {
+                return Err(windows::core::Error::from_thread());
+            }
 
             let menu = self.build_menu()?;
             let title = wide(UNTITLED);
@@ -1460,7 +1469,11 @@ impl App {
 
     /// Re-renders the preview from the editor's text without touching the dirty flag.
     fn rerender(&self) {
-        let text = self.editor().text();
+        // The preview (and the footer's counts) keep showing the last text read in full.
+        let text = match self.editor().text() {
+            Ok(text) => text,
+            Err(e) => return log::error("rerender", &e),
+        };
         let markdown = String::from_utf16_lossy(&text);
         // A fresh token per render: the document cannot learn it, so it cannot forge a
         // copy button, and a click on a page already replaced names nothing.
@@ -1517,16 +1530,63 @@ impl App {
         SuppressDirty::set(&self.suppress_dirty)
     }
 
-    /// Replaces the document's text (after the caller has confirmed discarding).
-    fn load_content(&self, content: &str) {
+    /// Makes `content` the document's text and `file` (path, format, stamp) its file, clean
+    /// (after the caller has confirmed discarding). The text goes in first: when the editor
+    /// does not take all of it, the document's path and format are not switched to a file
+    /// whose text the editor does not hold — a save would write part of it over the file.
+    /// The failure is reported as `message` under `context`.
+    fn load_document(
+        &self,
+        content: &str,
+        file: (Option<PathBuf>, DocumentFormat, Option<FileStamp>),
+        context: &str,
+        message: &str,
+    ) -> bool {
+        let editor = self.editor();
         let suppress = self.suppress_dirty();
-        self.editor().set_text(content);
+        // Kept to put back if the new text does not go in whole.
+        let previous = editor.text();
+        let result = editor.set_text(content);
+        let restored = result.is_err()
+            && match previous {
+                Ok(previous) => {
+                    editor.set_units(&previous).inspect_err(|e| log::error("load_document restore", e)).is_ok()
+                }
+                Err(e) => {
+                    log::error("load_document restore", &e);
+                    false
+                }
+            };
         // EN_CHANGE from set_text has already asked for this; it coalesces, so asking again
         // only covers the case where no notification came.
         self.request_render();
         drop(suppress);
-        self.mark_clean();
-        self.update_title();
+        match result {
+            Ok(()) => {
+                let (path, format, stamp) = file;
+                self.state.borrow_mut().doc.set_document(path, format, stamp);
+                self.mark_clean();
+                self.update_title();
+                true
+            }
+            Err(e) => {
+                let outcome = if restored {
+                    "今の文書はそのまま残っています。"
+                } else {
+                    // What the editor holds now is in no file: untitled, so no save can
+                    // put it over one without the picker, and unsaved, so closing asks.
+                    {
+                        let mut st = self.state.borrow_mut();
+                        st.doc.set_document(None, DocumentFormat::default(), None);
+                        st.doc.mark_dirty();
+                    }
+                    self.update_title();
+                    "エディタの内容は無題の文書として残しています。"
+                };
+                self.report_error(context, &format!("{message} (エディタに読み込めませんでした。{outcome})"), Some(&e));
+                false
+            }
+        }
     }
 
     /// The document no longer has unsaved changes (read, saved, or replaced). Every such
@@ -1905,8 +1965,12 @@ impl App {
         if !self.confirm_discard(false) {
             return;
         }
-        self.state.borrow_mut().doc.set_document(None, DocumentFormat::default(), None);
-        self.load_content(SAMPLE_CONTENT);
+        self.load_document(
+            SAMPLE_CONTENT,
+            (None, DocumentFormat::default(), None),
+            "New",
+            "新しい文書を作れませんでした。",
+        );
     }
 
     fn open(&self) {
@@ -1970,17 +2034,17 @@ impl App {
     /// On failure the current document is deliberately left untouched.
     fn read_and_apply(&self, path: &Path, context: &str, message: &str) {
         match document::read(path) {
-            Ok(doc) => self.apply_opened(doc),
+            Ok(doc) => self.apply_opened(doc, context, message),
             Err(e) => self.report_file_error(context, message, &e),
         }
     }
 
     /// Every read funnels through here, so the path, the on-disk format and the text
     /// can never describe different files.
-    fn apply_opened(&self, doc: OpenedDocument) {
-        self.state.borrow_mut().doc.set_document(Some(doc.path.clone()), doc.format, doc.stamp);
-        self.load_content(&doc.content);
-        self.record_recent_folder(&doc.path);
+    fn apply_opened(&self, doc: OpenedDocument, context: &str, message: &str) {
+        if self.load_document(&doc.content, (Some(doc.path.clone()), doc.format, doc.stamp), context, message) {
+            self.record_recent_folder(&doc.path);
+        }
     }
 
     fn save(&self) {
@@ -2006,7 +2070,7 @@ impl App {
                 return; // Still dirty, so a discard gate reads this as "not safe".
             }
         }
-        let (text, replaced) = document::text_from_editor(&self.editor().text());
+        let Some((text, replaced)) = self.text_to_save(&path) else { return };
         if let Err(e) = document::save_atomic(&path, &text, &format) {
             // The dirty flag stays: a failed save can never pass for a successful one.
             self.report_error("Save", &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
@@ -2035,7 +2099,7 @@ impl App {
                 return;
             }
         };
-        let (text, replaced) = document::text_from_editor(&self.editor().text());
+        let Some((text, replaced)) = self.text_to_save(&path) else { return };
         if let Err(e) = document::save_atomic(&path, &text, &format) {
             // The document was never written there, so it must not claim that path.
             self.report_error("SaveAs", &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
@@ -2045,6 +2109,24 @@ impl App {
         self.warn_if_replaced(replaced);
         self.update_title();
         self.record_recent_folder(&path);
+    }
+
+    /// The editor's whole text as it is to be written to `path` (and whether U+FFFD had to
+    /// stand in for a lone surrogate), or `None` — reported, nothing written, the dirty
+    /// flag kept — when the editor did not hand all of it over: an empty or cut-short text
+    /// would be written over the file.
+    fn text_to_save(&self, path: &Path) -> Option<(String, bool)> {
+        match self.editor().text() {
+            Ok(units) => Some(document::text_from_editor(&units)),
+            Err(e) => {
+                self.report_error(
+                    "Save",
+                    &format!("保存できませんでした: {} (エディタから本文を取り出せませんでした。ファイルは変更していません。)", path.display()),
+                    Some(&e),
+                );
+                None
+            }
+        }
     }
 
     /// A save that had to substitute U+FFFD succeeded, but the user must not learn of the
@@ -2206,7 +2288,11 @@ impl App {
 
     fn apply_op(&self, op: impl FnOnce(&[u16], usize, usize) -> Edit) {
         let editor = self.editor();
-        let (text, start, len) = editor.text_and_selection();
+        // Every edit below is computed from the whole text; from part of it, it would
+        // replace the wrong range. Without the text, the action does nothing.
+        let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("apply_op", e)) else {
+            return;
+        };
         let edit = op(&text, start, len);
         editor.apply(&edit);
         editor.focus();
@@ -2215,7 +2301,11 @@ impl App {
     /// Enter in the editor: list continuation. Returns true when it consumed the key.
     fn on_editor_enter(&self) -> bool {
         let editor = self.editor();
-        let (text, start, len) = editor.text_and_selection();
+        // Without the text, Enter is left to the editor: a plain line break.
+        let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("on_editor_enter", e))
+        else {
+            return false;
+        };
         match md_ops::on_enter(&text, start, len) {
             Some(edit) => {
                 editor.apply(&edit);
@@ -2230,7 +2320,10 @@ impl App {
     /// key; outside a list the key keeps inserting a tab.
     fn on_editor_tab(&self, outdent: bool) -> bool {
         let editor = self.editor();
-        let (text, start, len) = editor.text_and_selection();
+        // Without the text, the key is left to the editor (a tab), as outside a list.
+        let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("on_editor_tab", e)) else {
+            return false;
+        };
         let Some(edit) = md_ops::indent_lines(&text, start, len, outdent) else {
             return false;
         };
@@ -2245,7 +2338,7 @@ impl App {
     /// 見出しへ移動: the document's headings as a popup menu at the editor's top-left.
     fn show_outline(&self) {
         let editor = self.editor();
-        let text = editor.text();
+        let Ok(text) = editor.text().inspect_err(|e| log::error("show_outline", e)) else { return };
         let headings = md_ops::headings(&text);
         let entries = md_ops::outline_entries(&headings, md_ops::OUTLINE_MENU_MAX);
         // A heading's menu id is its index + 1: TrackPopupMenu returns 0 for "none chosen".
@@ -2278,7 +2371,9 @@ impl App {
     /// 行へ移動: asks for a line number and puts the caret at that line's start.
     fn goto_line(&self) {
         let editor = self.editor();
-        let (text, start, _) = editor.text_and_selection();
+        let Ok((text, start, _)) = editor.text_and_selection().inspect_err(|e| log::error("goto_line", e)) else {
+            return;
+        };
         let current = md_ops::line_index_at(&text, start) + 1;
         let palette = self.state.borrow().palette;
         match goto_dialog::show(self.hwnd(), current, line_endings::count_lines(&text), palette) {
@@ -2417,8 +2512,9 @@ impl App {
         let data = self.find.get();
         const BUF: usize = 512;
         // Seed the search box with a short single-line selection.
-        let editor = self.editor();
-        let (text, start, len) = editor.text_and_selection();
+        // Without the text the dialog opens unseeded, with the previous search string.
+        let (text, start, len) =
+            self.editor().text_and_selection().inspect_err(|e| log::error("show_find", e)).unwrap_or_default();
         if len > 0 && len < BUF {
             let sel = &text[start..start + len];
             if !sel.iter().any(|&c| line_endings::is_break(c)) {
@@ -2515,8 +2611,10 @@ impl App {
             return;
         }
 
+        // Matches found in part of the text would replace or select the wrong ranges:
+        // without the whole text, find and replace do nothing.
         if flags.contains(FR_REPLACEALL) {
-            let text = editor.text();
+            let Ok(text) = editor.text().inspect_err(|e| log::error("find_or_replace", e)) else { return };
             let matches = search::find_all(&text, &query, case, whole);
             let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
                 self.find_message_box("一致する文字列が見つかりませんでした");
@@ -2531,14 +2629,20 @@ impl App {
         }
 
         if flags.contains(FR_REPLACE) {
-            let (text, start, len) = editor.text_and_selection();
+            let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("find_or_replace", e))
+            else {
+                return;
+            };
             if len > 0 && search::is_match_at(&text, start, len, &query, case, whole) {
                 editor.replace_selection(&replacement);
                 editor.set_selection(start + replacement.len(), 0);
             }
         }
 
-        let (text, start, len) = editor.text_and_selection();
+        let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("find_or_replace", e))
+        else {
+            return;
+        };
         let matches = search::find_all(&text, &query, case, whole);
         let found = if flags.contains(FR_FINDNEXT) && !flags.contains(FR_DOWN) {
             search::previous(&matches, start)
