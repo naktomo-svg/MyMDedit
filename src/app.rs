@@ -1717,7 +1717,8 @@ impl App {
         self.state.borrow().settings.current().clone()
     }
 
-    /// The single place a settings write's failure becomes visible to the user.
+    /// The single place a settings write's failure, or its notice (a backup made, or a
+    /// write not serialized with other instances'), becomes visible to the user.
     ///
     /// The write re-reads the file, so it can bring in another instance's changes (a
     /// theme switched over there). Whatever now differs on screen is re-applied here, so
@@ -1731,9 +1732,11 @@ impl App {
         let result = self.state.borrow_mut().settings.update(change);
         match result {
             Ok(None) => {}
-            // Saved, but over a file that had gone bad since startup: as at startup, the
-            // user hears what was lost and where the original went.
-            Ok(Some(notice)) => self.report_error("SettingsStore.save backup", &notice, None),
+            // Saved, with something the user should hear (see `SettingsStore::update`): the
+            // file had gone bad since startup and was backed up first (as at startup, what
+            // was lost and where the original went), and/or the write was not serialized
+            // with other instances' (the lock wait ran out, or the lock was unusable).
+            Ok(Some(notice)) => self.report_error("SettingsStore.save notice", &notice, None),
             Err(e) => self.report_error(
                 "SettingsStore.save",
                 "設定を保存できませんでした。この変更は次回の起動時には元に戻ります。",
