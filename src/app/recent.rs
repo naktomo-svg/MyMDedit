@@ -1,0 +1,250 @@
+//! 最近使ったフォルダ: the File menu's recent-folder items, and opening from one — first
+//! a background probe that the folder can be listed, then the prompt and the picker.
+//!
+//! A module of its own, like `doc_state`, so that the probe's state is private to it: the
+//! rest of `app` reaches it only through `RecentState`'s methods and the `App` methods
+//! defined here.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetMenuItemCount, GetMenuItemID, InsertMenuItemW, MENUITEMINFOW, MF_BYCOMMAND, MFT_SEPARATOR, MFT_STRING,
+    MIIM_FTYPE, MIIM_ID, MIIM_STRING, PostMessageW, RemoveMenu,
+};
+use windows::core::PWSTR;
+
+use super::{App, ID_EXIT, ID_RECENT_BASE, ID_RECENT_END, ID_RECENT_SEPARATOR, ModalScope, beep, spawn_worker};
+use crate::dialogs;
+use crate::log;
+use crate::settings;
+use crate::win::{WM_APP_FOLDER_PROBED, wide};
+
+/// A probe's result: the folder it listed, and whether that worked.
+type ProbeResult = (String, std::io::Result<()>);
+
+/// The background folder probe.
+pub(super) struct RecentState {
+    /// The folder a recent-folder click is waiting on the background probe for.
+    probing: RefCell<Option<String>>,
+    /// Results of the background folder probe. The window message is only a doorbell:
+    /// the payload never travels in lparam, so a forged or duplicated message can't hand
+    /// the UI thread a pointer to free.
+    tx: Sender<ProbeResult>,
+    rx: Receiver<ProbeResult>,
+    /// A probe result waiting for the current modal dialog to close, with the folder it
+    /// is about (the folder being probed may have changed by the time it is delivered).
+    pending: RefCell<Option<ProbeResult>>,
+}
+
+impl Default for RecentState {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        RecentState { probing: RefCell::new(None), tx, rx, pending: RefCell::new(None) }
+    }
+}
+
+impl RecentState {
+    /// The probe result waiting for a modal to close, if any; it is no longer waiting.
+    pub(super) fn take_pending(&self) -> Option<ProbeResult> {
+        self.pending.borrow_mut().take()
+    }
+}
+
+impl App {
+    pub(super) fn record_recent_folder(&self, file: &Path) {
+        let Some(folder) = file.parent().map(|p| p.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if folder.is_empty() {
+            return;
+        }
+        let current = self.current_settings().recent_folders;
+        if settings::add_recent_folder(&current, &folder) == current {
+            return; // Saving the same file again changes nothing worth a settings write.
+        }
+        // persist_settings rebuilds the menu.
+        self.persist_settings(|s| s.recent_folders = settings::add_recent_folder(&s.recent_folders, &folder));
+    }
+
+    fn remove_recent_folder(&self, folder: &str) {
+        self.persist_settings(|s| s.recent_folders = settings::remove_recent_folder(&s.recent_folders, folder));
+    }
+
+    /// The recent-folder items (and the separator above them) are found by their ids,
+    /// never by position or count: an insert that failed, or a File menu item added later,
+    /// cannot make the next rebuild remove the wrong item.
+    pub(super) fn rebuild_recent_menu(&self) {
+        let menu = self.ui.get().file_menu;
+        let folders = self.current_settings().recent_folders;
+        unsafe {
+            // Whatever is there now goes; ids that are not present simply fail.
+            for id in std::iter::once(ID_RECENT_SEPARATOR).chain(ID_RECENT_BASE..ID_RECENT_END) {
+                let _ = RemoveMenu(menu, id as u32, MF_BYCOMMAND);
+            }
+            if folders.is_empty() {
+                return;
+            }
+            // Each insert goes just above the separator over 終了, so they line up in order.
+            let insert = |item: &MENUITEMINFOW| {
+                let count = u32::try_from(GetMenuItemCount(Some(menu))).unwrap_or(0);
+                let Some(exit) = (0..count).find(|&i| GetMenuItemID(menu, i as i32) == ID_EXIT as u32) else {
+                    log::error("rebuild_recent_menu", "終了 is not in the File menu");
+                    return;
+                };
+                log::if_err("InsertMenuItemW", InsertMenuItemW(menu, exit.saturating_sub(1), true, item));
+            };
+            insert(&MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID,
+                fType: MFT_SEPARATOR,
+                wID: ID_RECENT_SEPARATOR as u32,
+                ..Default::default()
+            });
+            // The cap keeps every id inside its reserved range, whatever the list holds.
+            for (i, folder) in folders.iter().take(settings::limits::RECENT_FOLDER_COUNT).enumerate() {
+                let name =
+                    Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
+                // Win32 menus have no per-item tooltip; the full path goes in the
+                // right-hand column instead.
+                let label = match name {
+                    Some(n) => format!("{}\t{}", n.replace('&', "&&"), folder.replace('&', "&&")),
+                    None => folder.replace('&', "&&"),
+                };
+                let mut t = wide(&label);
+                insert(&MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_FTYPE | MIIM_ID | MIIM_STRING,
+                    fType: MFT_STRING,
+                    wID: (ID_RECENT_BASE + i as u16) as u32,
+                    dwTypeData: PWSTR(t.as_mut_ptr()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    /// Step 1 of opening from a recent folder: confirm the folder can be listed, off the
+    /// UI thread — an unreachable network drive blocks for the SMB/DNS timeout.
+    /// Taken under `ModalScope` like the modal commands, though it shows nothing itself:
+    /// a result it picks up is delivered (with its prompt and picker) as the scope ends.
+    pub(super) fn open_from_recent(&self, _modal: &ModalScope, index: usize) {
+        let Some(folder) = self.current_settings().recent_folders.get(index).cloned() else {
+            return;
+        };
+        let probing = self.recent.probing.borrow().clone();
+        if probing.as_deref() == Some(folder.as_str()) {
+            // The same folder again. A doorbell may have been lost; pick up a result that
+            // is already there (delivered when `_modal` ends).
+            if !self.collect_probe_result() {
+                // Still checking (an unreachable network drive takes a while).
+                beep();
+            }
+            return;
+        }
+        // Another folder (or none): this click is what counts now. An earlier probe still
+        // running reports a folder nobody is waiting for, and its result is dropped.
+        *self.recent.probing.borrow_mut() = Some(folder.clone());
+        let hwnd = self.hwnd().0 as isize;
+        let tx = self.recent.tx.clone();
+        let shown = folder.clone();
+        let spawned = spawn_worker("FolderProbe", move || {
+            // Listing must actually be attempted: one entry is enough. An empty folder
+            // is a perfectly good folder; only the error matters.
+            let result = std::fs::read_dir(&folder).and_then(|mut it| it.next().transpose().map(|_| ()));
+            if tx.send((folder, result)).is_err() {
+                return; // The app is gone.
+            }
+            unsafe {
+                if let Err(e) = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_FOLDER_PROBED, WPARAM(0), LPARAM(0)) {
+                    // The result waits in the channel; the next click on a recent folder collects it.
+                    log::error("open_from_recent PostMessage", &e);
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            *self.recent.probing.borrow_mut() = None;
+            self.report_error("OpenFromFolder", &format!("このフォルダを確認できませんでした: {shown}"), Some(&e));
+        }
+    }
+
+    /// Moves the result for the folder being probed now from the channel to
+    /// `pending`, dropping results for folders clicked before it. Whether one was
+    /// found.
+    pub(super) fn collect_probe_result(&self) -> bool {
+        let probing = self.recent.probing.borrow().clone();
+        let mut found = false;
+        while let Ok((folder, result)) = self.recent.rx.try_recv() {
+            if probing.as_deref() == Some(folder.as_str()) {
+                *self.recent.pending.borrow_mut() = Some((folder, result));
+                found = true;
+            } else {
+                log::error("FolderProbe", format!("dropped the result for {folder}: another folder was clicked since"));
+            }
+        }
+        found
+    }
+
+    /// Step 2: the probe's verdict. Only "not found" drops the entry; access denied or
+    /// a disconnected drive are likely temporary and the entry is the way back. A verdict
+    /// on a folder that is no longer the one being probed is stale and dropped.
+    pub(super) fn on_folder_probed(&self, modal: &ModalScope, probed: &str, result: std::io::Result<()>) {
+        let folder = {
+            let mut probing = self.recent.probing.borrow_mut();
+            if probing.as_deref() != Some(probed) {
+                drop(probing);
+                log::error("FolderProbe", format!("dropped a stale result for {probed}"));
+                return;
+            }
+            probing.take()
+        };
+        let Some(folder) = folder else {
+            return;
+        };
+        match result {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.report_error(
+                    "OpenFromFolder",
+                    &format!("このフォルダは見つかりません: {folder}（最近使ったフォルダから削除しました）"),
+                    Some(&e),
+                );
+                self.remove_recent_folder(&folder);
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.report_error(
+                    "OpenFromFolder",
+                    &format!("このフォルダにアクセスする権限がありません: {folder}"),
+                    Some(&e),
+                );
+                return;
+            }
+            Err(e) => {
+                self.report_error(
+                    "OpenFromFolder",
+                    &format!("このフォルダを読み取れませんでした: {folder}（ネットワークドライブが切断されている可能性があります）"),
+                    Some(&e),
+                );
+                return;
+            }
+        }
+        // The discard prompt comes after the probe, so a stale entry never asks
+        // 「保存しますか」 only to abort; and before the picker, so a save it triggers is
+        // never followed by loading a pre-save snapshot of that file.
+        if !self.confirm_discard(modal, false) {
+            return;
+        }
+        match dialogs::open_file(self.hwnd(), Some(Path::new(&folder))) {
+            Ok(Some(path)) => self.read_and_apply(&path, "OpenFromFolder", "ファイルを開けませんでした"),
+            Ok(None) => {}
+            Err(e) => self.report_error(
+                "OpenFromFolder",
+                &format!("ファイルを開けませんでした。 ({})", e.message()),
+                Some(&e),
+            ),
+        }
+    }
+}

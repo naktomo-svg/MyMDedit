@@ -95,6 +95,10 @@ pwsh ./scripts/Analyze-TechDebt.ps1           # 実行（Opusを使うためAPI�
 src/
 ├── main.rs             エントリポイント（COM初期化、コマンドライン引数）
 ├── app.rs              メインウィンドウ・メニュー・ツールバー・各コマンド
+├── app/                app.rsの子モジュール（状態をモジュールの中に隠す）
+│   ├── find.rs         検索・置換ダイアログ
+│   ├── recent.rs       最近使ったフォルダ（メニューとフォルダの確認）
+│   └── disk_check.rs   外部変更の検知
 ├── editor.rs           RichEditのラッパー
 ├── preview.rs          WebView2のホスト、リクエストフィルター、ナビゲーションガード
 ├── render.rs           Markdown → HTML文書（CSP・テーマCSS）

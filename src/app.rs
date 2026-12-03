@@ -18,10 +18,6 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
-use windows::Win32::UI::Controls::Dialogs::{
-    CommDlgExtendedError, FINDMSGSTRINGW, FINDREPLACE_FLAGS, FINDREPLACEW, FR_DIALOGTERM, FR_DOWN, FR_FINDNEXT,
-    FR_MATCHCASE, FR_REPLACE, FR_REPLACEALL, FR_WHOLEWORD, FindTextW, ReplaceTextW,
-};
 use windows::Win32::UI::Controls::RichEdit::{EN_DROPFILES, ENDROPFILES};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, NMHDR, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
@@ -46,7 +42,6 @@ use crate::log;
 use crate::md_ops::{self, Edit};
 use crate::preview::{self, Preview};
 use crate::render;
-use crate::search;
 use crate::settings::{self, AppSettings, SettingsStore, Theme};
 use crate::settings_dialog;
 use crate::theme::{self, Palette, fill};
@@ -323,7 +318,6 @@ pub struct Ui {
     buttons: [HWND; TOOL_BUTTON_COUNT],
     file_menu: HMENU,
     accel: HACCEL,
-    find_dialog: HWND,
     dpi: u32,
     fonts: Fonts,
 }
@@ -359,9 +353,6 @@ pub struct State {
     layout: Layout,
     installed_fonts: Vec<String>,
     icon_face: &'static str,
-    find_is_replace: bool,
-    /// The folder a recent-folder click is waiting on the background probe for.
-    probing_folder: Option<String>,
 }
 
 /// The open document and its file. A module of its own so that its fields are private to
@@ -619,15 +610,16 @@ mod doc_state {
     }
 }
 
-use doc_state::{DiskAction, DocState};
+use doc_state::DocState;
 
-/// Find/replace dialog data. Leaked once: the modeless common dialog keeps pointers
-/// into it for as long as it is open.
-struct FindData {
-    fr: FINDREPLACEW,
-    find: [u16; 512],
-    replace: [u16; 512],
-}
+mod find;
+use find::FindState;
+
+mod recent;
+use recent::RecentState;
+
+mod disk_check;
+use disk_check::DiskCheckState;
 
 /// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
 /// leave it set — a stuck `busy` refuses every later modal command and every close.
@@ -720,8 +712,6 @@ pub struct App {
     /// The character (`\r` or `\t`) whose key was consumed on key-down, to drop the
     /// WM_CHAR that follows; 0 for none.
     swallow_char: Cell<u16>,
-    /// A disk check is queued (see `WM_ACTIVATE`).
-    disk_check_pending: Cell<bool>,
     /// Re-entrancy guard for commands that show a modal dialog.
     busy: Cell<bool>,
     hovered: Cell<HWND>,
@@ -731,27 +721,12 @@ pub struct App {
     scroll_timer_on: Cell<bool>,
     /// Ctrl+wheel movement not yet worth a whole zoom step.
     wheel_accum: Cell<i32>,
-    find: Cell<*mut FindData>,
-    find_message: Cell<u32>,
-    /// Results of the background folder probe. The window message is only a doorbell:
-    /// the payload never travels in lparam, so a forged or duplicated message can't hand
-    /// the UI thread a pointer to free.
-    probe_tx: std::sync::mpsc::Sender<(String, std::io::Result<()>)>,
-    probe_rx: std::sync::mpsc::Receiver<(String, std::io::Result<()>)>,
-    /// A probe result waiting for the current modal dialog to close, with the folder it
-    /// is about (the folder being probed may have changed by the time it is delivered).
-    pending_probe: RefCell<Option<(String, std::io::Result<()>)>>,
-    /// The external-change check's results: (file, stamp it was compared with, verdict).
-    /// Delivered the same way as the folder probe's.
-    disk_tx: std::sync::mpsc::Sender<(PathBuf, FileStamp, DiskChange)>,
-    disk_rx: std::sync::mpsc::Receiver<(PathBuf, FileStamp, DiskChange)>,
-    /// A check is running on a worker thread.
-    disk_check_running: Cell<bool>,
-    /// A check finished while a modal of ours was up, and its result was dropped: check
-    /// again once that modal is gone. Not every modal deactivates the main window (a
-    /// popup menu, a message box owned by the find dialog), so the activation that
-    /// follows cannot be relied on to do it.
-    disk_recheck: Cell<bool>,
+    /// The find/replace dialog (`find`).
+    find: FindState,
+    /// The recent-folder probe (`recent`).
+    recent: RecentState,
+    /// The external-change check (`disk_check`).
+    disk_check: DiskCheckState,
     /// The file of the last drop, waiting for `WM_APP_OPEN_DROPPED`. Only a slot, not a
     /// queue: a second drop before it is opened replaces the first.
     dropped: RefCell<Option<PathBuf>>,
@@ -782,8 +757,6 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
     let dark = is_dark(settings.current().theme);
     theme::set_app_dark_mode(dark);
 
-    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
-    let (disk_tx, disk_rx) = std::sync::mpsc::channel();
     let app = Rc::new(App {
         ui: Cell::new(Ui::default()),
         palette: Cell::new(Palette::new(dark)),
@@ -801,28 +774,19 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             layout: Layout::default(),
             installed_fonts,
             icon_face,
-            find_is_replace: false,
-            probing_folder: None,
         }),
         preview: RefCell::new(Preview::default()),
         suppress_dirty: Cell::new(false),
         close_confirmed: Cell::new(false),
         swallow_char: Cell::new(0),
-        disk_check_pending: Cell::new(false),
         busy: Cell::new(false),
         hovered: Cell::new(HWND::default()),
         wheel_accum: Cell::new(0),
         render_pending: Cell::new(false),
         scroll_timer_on: Cell::new(false),
-        find: Cell::new(std::ptr::null_mut()),
-        find_message: Cell::new(0),
-        probe_tx,
-        probe_rx,
-        pending_probe: RefCell::new(None),
-        disk_tx,
-        disk_rx,
-        disk_check_running: Cell::new(false),
-        disk_recheck: Cell::new(false),
+        find: FindState::default(),
+        recent: RecentState::default(),
+        disk_check: DiskCheckState::default(),
         dropped: RefCell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
@@ -867,7 +831,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
                 }
                 _ => {}
             }
-            let find = app.ui.get().find_dialog;
+            let find = app.find.dialog();
             if !find.is_invalid() && IsDialogMessageW(find, &msg).as_bool() {
                 continue;
             }
@@ -1074,12 +1038,7 @@ impl App {
                 .collect();
             let accel = CreateAcceleratorTableW(&accels)?;
 
-            let find_message = RegisterWindowMessageW(FINDMSGSTRINGW);
-            self.find_message.set(find_message);
-            // Leaked, and only ever reached through this raw pointer (see show_find).
-            let find =
-                Box::into_raw(Box::new(FindData { fr: FINDREPLACEW::default(), find: [0; 512], replace: [0; 512] }));
-            self.find.set(find);
+            self.find.init();
 
             self.ui.set(Ui {
                 hwnd,
@@ -1089,7 +1048,6 @@ impl App {
                 buttons,
                 file_menu: GetSubMenu(menu, 0),
                 accel,
-                find_dialog: HWND::default(),
                 dpi,
                 fonts: Fonts::default(),
             });
@@ -1829,140 +1787,7 @@ impl App {
         self.persist_settings(|s| *s = edits.apply(s));
     }
 
-    // ---- recent folders ------------------------------------------------------------
-
-    fn record_recent_folder(&self, file: &Path) {
-        let Some(folder) = file.parent().map(|p| p.to_string_lossy().into_owned()) else {
-            return;
-        };
-        if folder.is_empty() {
-            return;
-        }
-        let current = self.current_settings().recent_folders;
-        if settings::add_recent_folder(&current, &folder) == current {
-            return; // Saving the same file again changes nothing worth a settings write.
-        }
-        // persist_settings rebuilds the menu.
-        self.persist_settings(|s| s.recent_folders = settings::add_recent_folder(&s.recent_folders, &folder));
-    }
-
-    fn remove_recent_folder(&self, folder: &str) {
-        self.persist_settings(|s| s.recent_folders = settings::remove_recent_folder(&s.recent_folders, folder));
-    }
-
-    /// The recent-folder items (and the separator above them) are found by their ids,
-    /// never by position or count: an insert that failed, or a File menu item added later,
-    /// cannot make the next rebuild remove the wrong item.
-    fn rebuild_recent_menu(&self) {
-        let menu = self.ui.get().file_menu;
-        let folders = self.current_settings().recent_folders;
-        unsafe {
-            // Whatever is there now goes; ids that are not present simply fail.
-            for id in std::iter::once(ID_RECENT_SEPARATOR).chain(ID_RECENT_BASE..ID_RECENT_END) {
-                let _ = RemoveMenu(menu, id as u32, MF_BYCOMMAND);
-            }
-            if folders.is_empty() {
-                return;
-            }
-            // Each insert goes just above the separator over 終了, so they line up in order.
-            let insert = |item: &MENUITEMINFOW| {
-                let count = u32::try_from(GetMenuItemCount(Some(menu))).unwrap_or(0);
-                let Some(exit) = (0..count).find(|&i| GetMenuItemID(menu, i as i32) == ID_EXIT as u32) else {
-                    log::error("rebuild_recent_menu", "終了 is not in the File menu");
-                    return;
-                };
-                log::if_err("InsertMenuItemW", InsertMenuItemW(menu, exit.saturating_sub(1), true, item));
-            };
-            insert(&MENUITEMINFOW {
-                cbSize: size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_FTYPE | MIIM_ID,
-                fType: MFT_SEPARATOR,
-                wID: ID_RECENT_SEPARATOR as u32,
-                ..Default::default()
-            });
-            // The cap keeps every id inside its reserved range, whatever the list holds.
-            for (i, folder) in folders.iter().take(settings::limits::RECENT_FOLDER_COUNT).enumerate() {
-                let name =
-                    Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
-                // Win32 menus have no per-item tooltip; the full path goes in the
-                // right-hand column instead.
-                let label = match name {
-                    Some(n) => format!("{}\t{}", n.replace('&', "&&"), folder.replace('&', "&&")),
-                    None => folder.replace('&', "&&"),
-                };
-                let mut t = wide(&label);
-                insert(&MENUITEMINFOW {
-                    cbSize: size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_FTYPE | MIIM_ID | MIIM_STRING,
-                    fType: MFT_STRING,
-                    wID: (ID_RECENT_BASE + i as u16) as u32,
-                    dwTypeData: PWSTR(t.as_mut_ptr()),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
-    /// Step 1 of opening from a recent folder: confirm the folder can be listed, off the
-    /// UI thread — an unreachable network drive blocks for the SMB/DNS timeout.
-    /// Taken under `ModalScope` like the modal commands, though it shows nothing itself:
-    /// a result it picks up is delivered (with its prompt and picker) as the scope ends.
-    fn open_from_recent(&self, _modal: &ModalScope, index: usize) {
-        let Some(folder) = self.current_settings().recent_folders.get(index).cloned() else {
-            return;
-        };
-        let probing = self.state.borrow().probing_folder.clone();
-        if probing.as_deref() == Some(folder.as_str()) {
-            // The same folder again. A doorbell may have been lost; pick up a result that
-            // is already there (delivered when `_modal` ends).
-            if !self.collect_probe_result() {
-                // Still checking (an unreachable network drive takes a while).
-                beep();
-            }
-            return;
-        }
-        // Another folder (or none): this click is what counts now. An earlier probe still
-        // running reports a folder nobody is waiting for, and its result is dropped.
-        self.state.borrow_mut().probing_folder = Some(folder.clone());
-        let hwnd = self.hwnd().0 as isize;
-        let tx = self.probe_tx.clone();
-        let shown = folder.clone();
-        let spawned = spawn_worker("FolderProbe", move || {
-            // Listing must actually be attempted: one entry is enough. An empty folder
-            // is a perfectly good folder; only the error matters.
-            let result = std::fs::read_dir(&folder).and_then(|mut it| it.next().transpose().map(|_| ()));
-            if tx.send((folder, result)).is_err() {
-                return; // The app is gone.
-            }
-            unsafe {
-                if let Err(e) = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_FOLDER_PROBED, WPARAM(0), LPARAM(0)) {
-                    // The result waits in the channel; the next click on a recent folder collects it.
-                    log::error("open_from_recent PostMessage", &e);
-                }
-            }
-        });
-        if let Err(e) = spawned {
-            self.state.borrow_mut().probing_folder = None;
-            self.report_error("OpenFromFolder", &format!("このフォルダを確認できませんでした: {shown}"), Some(&e));
-        }
-    }
-
-    /// Moves the result for the folder being probed now from the channel to
-    /// `pending_probe`, dropping results for folders clicked before it. Whether one was
-    /// found.
-    fn collect_probe_result(&self) -> bool {
-        let probing = self.state.borrow().probing_folder.clone();
-        let mut found = false;
-        while let Ok((folder, result)) = self.probe_rx.try_recv() {
-            if probing.as_deref() == Some(folder.as_str()) {
-                *self.pending_probe.borrow_mut() = Some((folder, result));
-                found = true;
-            } else {
-                log::error("FolderProbe", format!("dropped the result for {folder}: another folder was clicked since"));
-            }
-        }
-        found
-    }
+    // ---- recent folders: `recent` ----------------------------------------------------
 
     /// Handles what waited for a modal dialog to close, unless one is up; then it runs
     /// again when that modal's `ModalScope` ends: a waiting probe result (it opens a
@@ -1975,7 +1800,7 @@ impl App {
             return;
         }
         let Some(modal) = self.modal() else { return };
-        let pending = self.pending_probe.borrow_mut().take();
+        let pending = self.recent.take_pending();
         match pending {
             // When `modal` ends this runs again for the rest: the disk recheck, and a
             // newer probe result that arrived while this one's prompts were up.
@@ -1983,71 +1808,10 @@ impl App {
             None => {
                 // Nothing of its own was shown: coming back here would only loop.
                 modal.release_without_delivering();
-                if self.disk_recheck.take() {
+                if self.disk_check.take_recheck() {
                     self.check_external_change();
                 }
             }
-        }
-    }
-
-    /// Step 2: the probe's verdict. Only "not found" drops the entry; access denied or
-    /// a disconnected drive are likely temporary and the entry is the way back. A verdict
-    /// on a folder that is no longer the one being probed is stale and dropped.
-    fn on_folder_probed(&self, modal: &ModalScope, probed: &str, result: std::io::Result<()>) {
-        let folder = {
-            let mut st = self.state.borrow_mut();
-            if st.probing_folder.as_deref() != Some(probed) {
-                drop(st);
-                log::error("FolderProbe", format!("dropped a stale result for {probed}"));
-                return;
-            }
-            st.probing_folder.take()
-        };
-        let Some(folder) = folder else {
-            return;
-        };
-        match result {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.report_error(
-                    "OpenFromFolder",
-                    &format!("このフォルダは見つかりません: {folder}（最近使ったフォルダから削除しました）"),
-                    Some(&e),
-                );
-                self.remove_recent_folder(&folder);
-                return;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                self.report_error(
-                    "OpenFromFolder",
-                    &format!("このフォルダにアクセスする権限がありません: {folder}"),
-                    Some(&e),
-                );
-                return;
-            }
-            Err(e) => {
-                self.report_error(
-                    "OpenFromFolder",
-                    &format!("このフォルダを読み取れませんでした: {folder}（ネットワークドライブが切断されている可能性があります）"),
-                    Some(&e),
-                );
-                return;
-            }
-        }
-        // The discard prompt comes after the probe, so a stale entry never asks
-        // 「保存しますか」 only to abort; and before the picker, so a save it triggers is
-        // never followed by loading a pre-save snapshot of that file.
-        if !self.confirm_discard(modal, false) {
-            return;
-        }
-        match dialogs::open_file(self.hwnd(), Some(Path::new(&folder))) {
-            Ok(Some(path)) => self.read_and_apply(&path, "OpenFromFolder", "ファイルを開けませんでした"),
-            Ok(None) => {}
-            Err(e) => self.report_error(
-                "OpenFromFolder",
-                &format!("ファイルを開けませんでした。 ({})", e.message()),
-                Some(&e),
-            ),
         }
     }
 
@@ -2265,74 +2029,7 @@ impl App {
         self.mark_clean();
     }
 
-    /// The window was activated: has another program changed or removed the open file?
-    /// Runs from a posted message, never inside WM_ACTIVATE. Looking is left to a worker
-    /// thread, like the recent-folder probe: a file on a network drive that has dropped
-    /// blocks the stat for the SMB timeout, and this runs on every activation.
-    fn check_external_change(&self) {
-        if self.disk_check_running.get() {
-            // One at a time. A doorbell may have been lost; pick up a result already there.
-            self.on_disk_checked();
-            return;
-        }
-        let (path, recorded) = {
-            let st = self.state.borrow();
-            (st.doc.path().map(Path::to_path_buf), st.doc.disk_stamp())
-        };
-        let (Some(path), Some(recorded)) = (path, recorded) else { return };
-        self.disk_check_running.set(true);
-        let hwnd = self.hwnd().0 as isize;
-        let tx = self.disk_tx.clone();
-        let spawned = spawn_worker("DiskCheck", move || {
-            let change = document::check_disk(&path, recorded);
-            if tx.send((path, recorded, change)).is_err() {
-                return; // The app is gone.
-            }
-            unsafe {
-                if let Err(e) = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_DISK_CHECKED, WPARAM(0), LPARAM(0)) {
-                    // The result waits in the channel; the next activation collects it.
-                    log::error("check_external_change PostMessage", &e);
-                }
-            }
-        });
-        if spawned.is_err() {
-            // Already logged; the next activation tries again.
-            self.disk_check_running.set(false);
-        }
-    }
-
-    /// The worker's verdict on the open file, acted on only if it still concerns the
-    /// document as it is now (another file may have been opened, or this one saved,
-    /// while it looked).
-    fn on_disk_checked(&self) {
-        let Some((checked_path, checked_stamp, change)) = self.disk_rx.try_iter().last() else { return };
-        self.disk_check_running.set(false);
-        // Our own modal is up: the result may be stale by the time it closes, so check
-        // again then (`deliver_deferred`, as that modal's scope ends).
-        let Some(_modal) = self.modal() else {
-            self.disk_recheck.set(true);
-            return;
-        };
-        let action = self.state.borrow_mut().doc.on_disk_checked(&checked_path, checked_stamp, change);
-        match action {
-            DiskAction::Nothing => {}
-            DiskAction::ReportMissing(path) => self.report_error(
-                "check_external_change",
-                &format!("開いているファイルが見つかりません（別のアプリで削除または移動されました）: {}  保存すると作り直します。", path.display()),
-                None,
-            ),
-            DiskAction::AskReload { path, name, dirty } => {
-                // An undisplayable prompt keeps the editor's text: nothing is lost.
-                let reload = dialogs::confirm_reload(self.hwnd(), &name, dirty).unwrap_or_else(|e| {
-                    log::error("confirm_reload", &e);
-                    false
-                });
-                if reload {
-                    self.read_and_apply(&path, "Reload", "ファイルを読み込み直せませんでした");
-                }
-            }
-        }
-    }
+    // ---- external changes: `disk_check` ---------------------------------------------
 
     fn exit(&self, modal: &ModalScope) {
         if !self.confirm_discard(modal, false) {
@@ -2594,164 +2291,12 @@ impl App {
         self.report_error("OpenUrl", &format!("ブラウザでページを開けませんでした: {}", page.url()), Some(e));
     }
 
-    // ---- find / replace --------------------------------------------------------------
-
-    fn show_find(&self, replace: bool) {
-        let ui = self.ui.get();
-        if !ui.find_dialog.is_invalid() {
-            if self.state.borrow().find_is_replace == replace {
-                unsafe {
-                    let _ = SetFocus(Some(ui.find_dialog));
-                }
-                return;
-            }
-            unsafe {
-                if let Err(e) = DestroyWindow(ui.find_dialog) {
-                    log::error("DestroyWindow find dialog", &e);
-                }
-            }
-            // Forget it now: should the new dialog fail, a dead handle left here would be
-            // "focused" by every later Ctrl+F instead of a new one being made.
-            self.update_ui(|ui| ui.find_dialog = HWND::default());
-        }
-        // Never a reference to FindData: the dialog writes through the pointers handed to
-        // it below for as long as it is open, and a `&mut` they were derived from would be
-        // invalidated (under the aliasing rules) by the next read of the same memory, after
-        // which the dialog's writes are undefined behaviour. Raw pointers from the one
-        // allocation are all of equal standing.
-        let data = self.find.get();
-        const BUF: usize = 512;
-        // Seed the search box with a short single-line selection.
-        // Without the text the dialog opens unseeded, with the previous search string.
-        let (text, start, len) =
-            self.editor().text_and_selection().inspect_err(|e| log::error("show_find", e)).unwrap_or_default();
-        if len > 0 && len < BUF {
-            let sel = &text[start..start + len];
-            if !sel.iter().any(|&c| line_endings::is_break(c)) {
-                let mut seeded = [0u16; BUF];
-                seeded[..len].copy_from_slice(sel);
-                unsafe { (&raw mut (*data).find).write(seeded) };
-            }
-        }
-        let old_flags = unsafe { (*data).fr.Flags };
-        let flags = if old_flags.0 == 0 { FR_DOWN } else { old_flags & (FR_DOWN | FR_MATCHCASE | FR_WHOLEWORD) };
-        let fr = unsafe { &raw mut (*data).fr };
-        unsafe {
-            fr.write(FINDREPLACEW {
-                lStructSize: size_of::<FINDREPLACEW>() as u32,
-                hwndOwner: ui.hwnd,
-                Flags: flags,
-                lpstrFindWhat: PWSTR((&raw mut (*data).find).cast()),
-                lpstrReplaceWith: PWSTR((&raw mut (*data).replace).cast()),
-                wFindWhatLen: BUF as u16,
-                wReplaceWithLen: BUF as u16,
-                ..Default::default()
-            });
-        }
-        let dialog = unsafe { if replace { ReplaceTextW(fr) } else { FindTextW(fr) } };
-        if dialog.is_invalid() {
-            let code = unsafe { CommDlgExtendedError() };
-            // The user asked for this dialog; its absence needs explaining, like the others'.
-            self.report_error(
-                "FindTextW",
-                if replace {
-                    "置換ダイアログを表示できませんでした。"
-                } else {
-                    "検索ダイアログを表示できませんでした。"
-                },
-                Some(&format!("could not create the dialog: CommDlgExtendedError={}", code.0)),
-            );
-            return;
-        }
-        self.state.borrow_mut().find_is_replace = replace;
-        self.update_ui(|ui| ui.find_dialog = dialog);
-    }
-
-    fn find_message_box(&self, _modal: &ModalScope, text: &str) {
-        let owner = self.ui.get().find_dialog;
-        let owner = if owner.is_invalid() { self.hwnd() } else { owner };
-        win::message_box(Some(owner), text, MB_OK | MB_ICONINFORMATION);
-    }
+    // ---- find / replace: `find` ------------------------------------------------------
 
     fn select_and_reveal(&self, start: usize, len: usize) {
         let editor = self.editor();
         editor.set_selection(start, len);
         editor.scroll_caret();
-    }
-
-    fn on_find_message(&self) {
-        // Copy everything out first: the message boxes below run a modal loop in which the
-        // dialog (or show_find) can rewrite FindData. Read through the raw pointer, never
-        // a reference (see show_find).
-        let (flags, query, replacement): (FINDREPLACE_FLAGS, Vec<u16>, Vec<u16>) = unsafe {
-            let data = self.find.get();
-            let (find, replace) = ((&raw const (*data).find).read(), (&raw const (*data).replace).read());
-            let cut = |b: &[u16]| b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec();
-            ((*data).fr.Flags, cut(&find), cut(&replace))
-        };
-        if flags.contains(FR_DIALOGTERM) {
-            self.update_ui(|ui| ui.find_dialog = HWND::default());
-            return;
-        }
-        // The find dialog is modeless and its own top-level window, so a modal of ours
-        // does not disable it. Acting now would change the text under that modal (行へ移動
-        // has already counted the lines; the reload prompt has already read `dirty`).
-        // Its message boxes are modals too, so it takes `busy` like any modal command.
-        let Some(modal) = self.modal_or_beep() else { return };
-        self.find_or_replace(&modal, flags, query, replacement);
-    }
-
-    fn find_or_replace(&self, modal: &ModalScope, flags: FINDREPLACE_FLAGS, query: Vec<u16>, replacement: Vec<u16>) {
-        let case = flags.contains(FR_MATCHCASE);
-        let whole = flags.contains(FR_WHOLEWORD);
-        let editor = self.editor();
-        if query.is_empty() {
-            self.find_message_box(modal, "検索する文字列を入力してください");
-            return;
-        }
-
-        // Matches found in part of the text would replace or select the wrong ranges:
-        // without the whole text, find and replace do nothing.
-        if flags.contains(FR_REPLACEALL) {
-            let Ok(text) = editor.text().inspect_err(|e| log::error("find_or_replace", e)) else { return };
-            let matches = search::find_all(&text, &query, case, whole);
-            let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
-                self.find_message_box(modal, "一致する文字列が見つかりませんでした");
-                return;
-            };
-            // One replacement over the span covering every match: one undo step, one
-            // re-render.
-            editor.set_selection(start, end - start);
-            editor.replace_selection(&new);
-            self.find_message_box(modal, &format!("{}件を置換しました", matches.len()));
-            return;
-        }
-
-        if flags.contains(FR_REPLACE) {
-            let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("find_or_replace", e))
-            else {
-                return;
-            };
-            if len > 0 && search::is_match_at(&text, start, len, &query, case, whole) {
-                editor.replace_selection(&replacement);
-                editor.set_selection(start + replacement.len(), 0);
-            }
-        }
-
-        let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("find_or_replace", e))
-        else {
-            return;
-        };
-        let matches = search::find_all(&text, &query, case, whole);
-        let found = if flags.contains(FR_FINDNEXT) && !flags.contains(FR_DOWN) {
-            search::previous(&matches, start)
-        } else {
-            search::next(&matches, start + len)
-        };
-        match found {
-            Some(i) => self.select_and_reveal(i, query.len()),
-            None => self.find_message_box(modal, "見つかりませんでした"),
-        }
     }
 
     // ---- dispatch --------------------------------------------------------------------
@@ -2889,11 +2434,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     {
         return r;
     }
-    if msg == app.find_message.get() && msg != 0 {
-        // Only our own FINDREPLACEW: another process can post this registered message
-        // with any lparam, and it is about to be dereferenced.
-        let ours = unsafe { &raw const (*app.find.get()).fr };
-        if lparam.0 as *const FINDREPLACEW == ours {
+    if app.find.is_message(msg) {
+        // Only our own FINDREPLACEW (`FindState::is_ours`).
+        if app.find.is_ours(lparam) {
             app.on_find_message();
         }
         return LRESULT(0);
@@ -2951,15 +2494,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_ACTIVATE => {
             // Coming back from another program is when its changes to the file show up.
-            // Posted, not handled here: the check may show a dialog, and activation is
-            // the middle of a focus change.
-            if loword(wparam.0) as u32 != WA_INACTIVE && !app.disk_check_pending.replace(true) {
-                unsafe {
-                    if let Err(e) = PostMessageW(Some(hwnd), WM_APP_CHECK_DISK, WPARAM(0), LPARAM(0)) {
-                        log::error("WM_ACTIVATE PostMessage", &e);
-                        app.disk_check_pending.set(false);
-                    }
-                }
+            if loword(wparam.0) as u32 != WA_INACTIVE {
+                app.queue_disk_check();
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -2968,8 +2504,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_APP_CHECK_DISK => {
-            app.disk_check_pending.set(false);
-            app.check_external_change();
+            app.on_check_disk();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SCROLL_SYNC => {
@@ -3207,6 +2742,44 @@ mod tests {
     use super::{Busy, ModalScope, SuppressDirty, push_banner_message};
     use std::cell::Cell;
 
+    /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
+    /// count across all of them, so moving code into a child module cannot hide it.
+    fn all_sources() -> String {
+        std::iter::once(include_str!("app.rs")).chain(CHILD_SOURCES.iter().map(|&(_, source)| source)).collect()
+    }
+
+    /// Every `.rs` file under `src/app/` (path relative to it, `/`-separated) and its text.
+    /// `every_child_module_file_is_in_the_source_checks` fails when a file is missing here.
+    const CHILD_SOURCES: &[(&str, &str)] = &[
+        ("find.rs", include_str!("app/find.rs")),
+        ("recent.rs", include_str!("app/recent.rs")),
+        ("disk_check.rs", include_str!("app/disk_check.rs")),
+    ];
+
+    /// A file added under `src/app/` but not to `CHILD_SOURCES` would go uncounted by the
+    /// source checks, and they would pass without a word.
+    #[test]
+    fn every_child_module_file_is_in_the_source_checks() {
+        fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("read src/app") {
+                let entry = entry.expect("read src/app entry");
+                let name = entry.file_name().into_string().expect("UTF-8 file name");
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, &format!("{prefix}{name}/"), out);
+                } else if name.ends_with(".rs") {
+                    out.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+        let mut on_disk = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("app"), "", &mut on_disk);
+        on_disk.sort();
+        let mut listed: Vec<String> = CHILD_SOURCES.iter().map(|&(name, _)| name.to_string()).collect();
+        listed.sort();
+        assert_eq!(on_disk, listed, "add every file under src/app/ to CHILD_SOURCES");
+    }
+
     /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
     /// takes the guard itself), however the scope ends; a refused scope runs nothing.
     #[test]
@@ -3267,7 +2840,7 @@ mod tests {
     /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
     #[test]
     fn deferred_work_is_delivered_by_the_scope_only() {
-        let source = include_str!("app.rs");
+        let source = &all_sources();
         let by_hand = source.matches(concat!("drop(", "busy)")).count();
         assert_eq!(by_hand, 0, "end the modal by dropping its ModalScope");
         let calls = source.matches(concat!(".deliver_", "deferred()")).count();
@@ -3375,7 +2948,7 @@ mod tests {
     /// write is `create_window`'s first one.
     #[test]
     fn ui_is_written_back_only_by_update_ui() {
-        let writes = include_str!("app.rs").matches(concat!(".ui", ".set(")).count();
+        let writes = all_sources().matches(concat!(".ui", ".set(")).count();
         assert_eq!(writes, 2, "write `ui` through `App::update_ui`, not a get/set pair");
     }
 
