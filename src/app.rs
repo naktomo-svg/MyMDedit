@@ -154,23 +154,33 @@ pub fn accelerator_command(vk: u16, ctrl: bool, shift: bool) -> Option<u16> {
     ACCELERATORS.iter().find(|a| a.0 == vk && a.1 == ctrl && a.2 == shift).map(|a| a.3)
 }
 
-/// How a shortcut is written for people: `Ctrl+Shift+S`.
-fn key_text(vk: u16, ctrl: bool, shift: bool) -> String {
+/// How a shortcut is written for people: `Ctrl+Shift+S`. `None` for a key not named
+/// here — never a guess: any other code read as a character (F3 is 0x72, "r") would
+/// label a menu with the wrong key. A test checks every key in ACCELERATORS has a name.
+fn key_text(vk: u16, ctrl: bool, shift: bool) -> Option<String> {
     let key = match vk {
         v if v == VK_RETURN.0 => "Enter".to_string(),
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => "+".to_string(),
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => "-".to_string(),
         v if v == VK_NUMPAD0.0 => "0".to_string(),
-        // Letters and digits are their own virtual-key codes.
-        v => char::from(v as u8).to_string(),
+        // Letters and digits, and only they, are their own virtual-key codes.
+        v @ (0x30..=0x39 | 0x41..=0x5A) => char::from(v as u8).to_string(),
+        _ => return None,
     };
-    format!("{}{}{key}", if ctrl { "Ctrl+" } else { "" }, if shift { "Shift+" } else { "" })
+    Some(format!("{}{}{key}", if ctrl { "Ctrl+" } else { "" }, if shift { "Shift+" } else { "" }))
 }
 
 /// The shortcut shown for `cmd`: its first entry in ACCELERATORS, so menus and the
 /// shortcut list name the key that actually works.
 fn shortcut_of(cmd: u16) -> Option<String> {
-    ACCELERATORS.iter().find(|a| a.3 == cmd).map(|&(vk, ctrl, shift, _)| key_text(vk, ctrl, shift))
+    ACCELERATORS.iter().find(|a| a.3 == cmd).and_then(|&(vk, ctrl, shift, _)| key_text(vk, ctrl, shift))
+}
+
+/// Where 行へ移動 puts the caret for the 1-based `line` the dialog returned. The dialog
+/// never returns 0, but that bound is its module's promise, not this one's: 0 reads as
+/// the first line rather than panicking (or wrapping) inside a window procedure.
+fn goto_target(text: &[u16], line: usize) -> usize {
+    md_ops::line_start_of(text, line.saturating_sub(1))
 }
 
 /// A row of ヘルプ → ショートカット一覧.
@@ -2397,7 +2407,7 @@ impl App {
         let current = md_ops::line_index_at(&text, start) + 1;
         let palette = self.palette.get();
         match goto_dialog::show(self.hwnd(), current, line_endings::count_lines(&text), palette) {
-            Ok(Some(line)) => self.select_and_reveal(md_ops::line_start_of(&text, line - 1), 0),
+            Ok(Some(line)) => self.select_and_reveal(goto_target(&text, line), 0),
             Ok(None) => {}
             Err(e) => self.report_error(
                 "GotoLine",
@@ -3137,6 +3147,35 @@ mod tests {
         assert!(text.contains("タスクの切り替え: Ctrl+Enter\n"));
         assert!(text.contains("ズームイン: Ctrl++\nズームアウト: Ctrl+-\nズームを100%に戻す: Ctrl+0\n"));
         assert_eq!(text.lines().count(), super::SHORTCUT_HELP.len());
+    }
+
+    /// B2-7: every accelerator's key has a name, and a key with none is not guessed at.
+    #[test]
+    fn every_accelerator_key_has_a_name() {
+        use super::key_text;
+        for &(vk, ctrl, shift, cmd) in super::ACCELERATORS {
+            let text = key_text(vk, ctrl, shift).unwrap_or_else(|| panic!("vk {vk:#x} (command {cmd}) has no name"));
+            let key = text.rsplit('+').next().filter(|k| !k.is_empty()).unwrap_or("+");
+            assert!(
+                matches!(key, "Enter" | "+" | "-") || key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
+                "vk {vk:#x} named {text:?}"
+            );
+        }
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F3, VK_OEM_COMMA};
+        // F3 is 0x72, which `as u8` used to turn into "r"; VK_OEM_COMMA into "¼".
+        assert_eq!(key_text(VK_F3.0, true, false), None);
+        assert_eq!(key_text(VK_OEM_COMMA.0, true, false), None);
+        assert_eq!(key_text(b'S' as u16, true, true).as_deref(), Some("Ctrl+Shift+S"));
+    }
+
+    /// B2-6: the dialog promises 1 or more, but that promise lives in another module; a 0
+    /// must not panic (debug) or wrap to usize::MAX (release) inside the window procedure.
+    #[test]
+    fn goto_line_zero_is_the_first_line() {
+        let text: Vec<u16> = "a\rb\rc".encode_utf16().collect();
+        assert_eq!(super::goto_target(&text, 0), 0);
+        assert_eq!(super::goto_target(&text, 1), 0);
+        assert_eq!(super::goto_target(&text, 3), 4);
     }
 
     #[test]
