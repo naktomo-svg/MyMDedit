@@ -1479,7 +1479,7 @@ impl App {
     fn report_file_error(&self, context: &str, message: &str, e: &ReadError) {
         let cause: Option<&dyn std::fmt::Display> = match e {
             ReadError::Io(io) => Some(io),
-            ReadError::InvalidEncoding(_) | ReadError::ContainsNul => None,
+            ReadError::InvalidEncoding(_) | ReadError::ContainsNul | ReadError::EditorReplaces { .. } => None,
         };
         self.report_error(context, &file_error_message(message, e), cause);
     }
@@ -2900,7 +2900,11 @@ mod tests {
     fn a_file_error_names_the_file() {
         use crate::document::ReadError;
         let message = r"ファイルを開けませんでした: C:\d\sjis.md";
-        for e in [ReadError::ContainsNul, ReadError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))] {
+        for e in [
+            ReadError::ContainsNul,
+            ReadError::EditorReplaces { ch: '\u{2028}', line: 3 },
+            ReadError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        ] {
             let banner = super::file_error_message(message, &e);
             assert!(banner.starts_with(message), "{banner}");
             assert!(banner.contains(&e.to_string()), "{banner}");
