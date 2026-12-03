@@ -34,6 +34,12 @@ pub mod limits {
     /// ahead unserialized: a wedged instance must not freeze this one. The UI thread is
     /// what waits.
     pub const LOCK_TIMEOUT_MS: u32 = 2000;
+    /// The longest font name GDI and RichEdit take, in UTF-16 units: `LF_FACESIZE` (32)
+    /// less its NUL. Each comma-separated candidate of a font setting must fit, so the
+    /// editor never has to cut a name (which would name some other font, or none).
+    pub const MAX_FONT_FACE_LEN: usize = 31;
+    /// The most UTF-16 units a whole font setting (all its candidates) may hold.
+    pub const MAX_FONT_FAMILY_LEN: usize = 256;
 
     pub fn clamp_font_size(v: f64) -> f64 {
         if v.is_nan() { MIN_FONT_SIZE } else { v.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) }
@@ -90,9 +96,35 @@ pub fn is_hex_color(s: &str) -> bool {
     (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Characters a font setting may not hold: they end a CSS string, declaration or rule
+/// (`"'\;{}`) or an HTML element (`<>`). A font name needs none of them. Control
+/// characters are refused too (a CSS string ends at a line break).
+const FONT_FAMILY_FORBIDDEN: [char; 8] = ['"', '\'', '\\', ';', '{', '}', '<', '>'];
+
+/// Whether `s` can be a font setting: a comma-separated list with at least one name, each
+/// name at most `limits::MAX_FONT_FACE_LEN` and the whole at most
+/// `limits::MAX_FONT_FAMILY_LEN` UTF-16 units, and none of the characters that could
+/// break out of the CSS it goes into. Checked when loading (the file is writable from
+/// outside the app) and when the settings dialog saves; render.rs still escapes what it
+/// interpolates, so this is a second layer, as for the background color.
+pub fn is_valid_font_family(s: &str) -> bool {
+    let names: Vec<&str> = s.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    !names.is_empty()
+        && s.encode_utf16().count() <= limits::MAX_FONT_FAMILY_LEN
+        && !s.contains(|c: char| c.is_control() || FONT_FAMILY_FORBIDDEN.contains(&c))
+        && names.iter().all(|n| n.encode_utf16().count() <= limits::MAX_FONT_FACE_LEN)
+}
+
 impl AppSettings {
     /// Brings a value read from disk back inside the bounds the app relies on.
     fn sanitized(mut self) -> Self {
+        let defaults = AppSettings::default();
+        if !is_valid_font_family(&self.editor_font_family) {
+            self.editor_font_family = defaults.editor_font_family;
+        }
+        if !is_valid_font_family(&self.preview_font_family) {
+            self.preview_font_family = defaults.preview_font_family;
+        }
         self.editor_font_size = limits::clamp_font_size(self.editor_font_size);
         self.preview_font_size = limits::clamp_font_size(self.preview_font_size);
         if self.preview_background_color.as_deref().is_some_and(|c| !is_hex_color(c)) {
@@ -139,10 +171,46 @@ const SETTINGS_FILE_FORMAT: DocumentFormat =
 pub enum Parsed {
     /// Every field read cleanly.
     Clean(AppSettings),
-    /// Readable as a whole, but these fields were invalid and fell back to defaults.
-    Partial(AppSettings, Vec<String>),
+    /// Readable as a whole, but some fields could not be used as they were.
+    Partial(AppSettings, Problems),
     /// Not a JSON object at all.
     Unreadable(String),
+}
+
+/// The fields (JSON keys) of a [`Parsed::Partial`] file that could not be used as they
+/// were. Told apart because the user is told different things: an unreadable field now
+/// holds its default, a corrected one may not (a size of 200 is now 48, not 14).
+#[derive(Debug, Default, PartialEq)]
+pub struct Problems {
+    /// Not readable as the field's type (a misspelt theme, a string for a number): the
+    /// default is used.
+    pub unreadable: Vec<String>,
+    /// Readable, but outside what the app accepts (a size of 200, "red" as a color, a font
+    /// name holding `{`): brought back inside, which for some values means the default.
+    pub corrected: Vec<String>,
+}
+
+impl Problems {
+    /// Every field named, unreadable ones first.
+    pub fn fields(&self) -> Vec<String> {
+        self.unreadable.iter().chain(&self.corrected).cloned().collect()
+    }
+
+    /// What the user is told at startup.
+    fn startup_message(&self) -> String {
+        let mut message = String::new();
+        if !self.unreadable.is_empty() {
+            message +=
+                &format!("一部の項目（{}）を読み込めなかったため、既定値を使います。", self.unreadable.join(", "));
+        }
+        if !self.corrected.is_empty() {
+            message += &format!(
+                "一部の項目（{}）は範囲外か使えない形式の値だったため、補正しました。",
+                self.corrected.join(", ")
+            );
+        }
+        message
+    }
 }
 
 /// Reads settings field by field, so one bad value (a misspelt theme, a string where a
@@ -161,7 +229,7 @@ pub fn parse_settings(text: &str) -> Parsed {
         Ok(serde_json::Value::Object(o)) => o,
         _ => return Parsed::Unreadable("既定の設定を組み立てられませんでした".into()),
     };
-    let mut rejected = Vec::new();
+    let mut problems = Problems::default();
     for (key, value) in object {
         if !merged.contains_key(&key) {
             continue; // Unknown keys (e.g. from a newer version) are ignored, not errors.
@@ -171,23 +239,23 @@ pub fn parse_settings(text: &str) -> Parsed {
         if serde_json::from_value::<AppSettings>(serde_json::Value::Object(candidate.clone())).is_ok() {
             merged = candidate;
         } else {
-            rejected.push(key);
+            problems.unreadable.push(key);
         }
     }
     let raw = serde_json::from_value::<AppSettings>(serde_json::Value::Object(merged)).unwrap_or_default();
     let settings = raw.clone().sanitized();
     // Values the app cannot use ("red" as a color, a size of 200) are corrected, and the
-    // correction is reported like a rejected field: the next save drops the original value.
+    // correction is reported too: the next save drops the original value.
     if let (Ok(serde_json::Value::Object(before)), Ok(serde_json::Value::Object(after))) =
         (serde_json::to_value(&raw), serde_json::to_value(&settings))
     {
         for (key, value) in &before {
-            if after.get(key) != Some(value) && !rejected.contains(key) {
-                rejected.push(key.clone());
+            if after.get(key) != Some(value) && !problems.unreadable.contains(key) {
+                problems.corrected.push(key.clone());
             }
         }
     }
-    if rejected.is_empty() { Parsed::Clean(settings) } else { Parsed::Partial(settings, rejected) }
+    if problems == Problems::default() { Parsed::Clean(settings) } else { Parsed::Partial(settings, problems) }
 }
 
 pub struct SettingsStore {
@@ -269,9 +337,7 @@ impl SettingsStore {
         };
         let (settings, problem) = match parsed {
             Parsed::Clean(s) => (s, None),
-            Parsed::Partial(s, fields) => {
-                (s, Some(format!("一部の項目（{}）を読み込めなかったため、既定値を使います。", fields.join(", "))))
-            }
+            Parsed::Partial(s, problems) => (s, Some(problems.startup_message())),
             Parsed::Unreadable(reason) => {
                 log::error("SettingsStore.load parse", &reason);
                 (
@@ -359,10 +425,11 @@ impl SettingsStore {
             Ok(Some(Parsed::Clean(s))) => s,
             // What could be read is newer than our view; what could not is filled in from
             // our view rather than the defaults, once the original is safe.
-            Ok(Some(Parsed::Partial(s, fields))) => match back_up(&path) {
+            Ok(Some(Parsed::Partial(s, problems))) => match back_up(&path) {
                 Ok(backup) => {
+                    let fields = problems.fields();
                     backup_notice = Some(format!(
-                        "設定ファイルの一部の項目（{}）を読み込めなかったため、その項目はいま画面にある値で書き直しました。元のファイルは {} に保存してあります。",
+                        "設定ファイルの一部の項目（{}）が読み込めないか使えない値だったため、その項目はいま画面にある値で書き直しました。元のファイルは {} に保存してあります。",
                         fields.join(", "),
                         backup.display()
                     ));
@@ -673,8 +740,9 @@ mod tests {
     #[test]
     fn one_bad_field_keeps_the_others() {
         match parse_settings(r#"{"theme": "dark", "editor_font_size": 20, "table_row_striping": true}"#) {
-            Parsed::Partial(s, rejected) => {
-                assert_eq!(rejected, vec!["theme"]);
+            Parsed::Partial(s, problems) => {
+                assert_eq!(problems.unreadable, vec!["theme"]);
+                assert!(problems.corrected.is_empty());
                 assert_eq!(s.theme, Theme::System);
                 assert_eq!(s.editor_font_size, 20.0);
                 assert!(s.table_row_striping);
@@ -748,15 +816,99 @@ mod tests {
     #[test]
     fn sanitizes_loaded_values() {
         match parse_settings(r#"{"editor_font_size": 200, "preview_background_color": "red"}"#) {
-            Parsed::Partial(s, fields) => {
+            Parsed::Partial(s, problems) => {
                 assert_eq!(s.editor_font_size, 48.0);
                 assert_eq!(s.preview_background_color, None);
                 assert_eq!(s.preview_font_family, "Segoe UI, sans-serif");
-                assert!(fields.contains(&"editor_font_size".to_string()));
-                assert!(fields.contains(&"preview_background_color".to_string()));
+                // Corrected, not unreadable: the size is 48 now, not the default 14.
+                assert!(problems.unreadable.is_empty(), "{problems:?}");
+                assert!(problems.corrected.contains(&"editor_font_size".to_string()));
+                assert!(problems.corrected.contains(&"preview_background_color".to_string()));
             }
             other => panic!("expected Partial, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unreadable_and_corrected_fields_are_told_apart() {
+        match parse_settings(r#"{"theme": "dark", "editor_font_size": 200, "preview_font_size": "big"}"#) {
+            Parsed::Partial(s, problems) => {
+                assert_eq!(problems.unreadable, vec!["preview_font_size", "theme"]);
+                assert_eq!(problems.corrected, vec!["editor_font_size"]);
+                assert_eq!(s.editor_font_size, limits::MAX_FONT_SIZE);
+                assert_eq!(s.preview_font_size, AppSettings::default().preview_font_size);
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_startup_warning_says_which_fields_fell_back_and_which_were_corrected() {
+        let dir = test_dir("problem-wording");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"editor_font_size": 200}"#).unwrap();
+        let warning = open(Some(path.clone())).take_load_warning().unwrap();
+        assert!(warning.contains("editor_font_size") && warning.contains("補正"), "{warning}");
+        assert!(!warning.contains("既定値"), "a clamped size is not the default: {warning}");
+        std::fs::write(&path, r#"{"theme": "dark"}"#).unwrap();
+        let warning = open(Some(path.clone())).take_load_warning().unwrap();
+        assert!(warning.contains("theme") && warning.contains("既定値"), "{warning}");
+        assert!(!warning.contains("補正"), "{warning}");
+        std::fs::write(&path, r#"{"theme": "dark", "preview_font_size": 1}"#).unwrap();
+        let warning = open(Some(path.clone())).take_load_warning().unwrap();
+        assert!(warning.contains("（theme）") && warning.contains("（preview_font_size）"), "{warning}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn font_families_are_checked() {
+        let default = AppSettings::default();
+        assert!(is_valid_font_family(&default.editor_font_family));
+        assert!(is_valid_font_family(&default.preview_font_family));
+        assert!(is_valid_font_family("游ゴシック, Yu Gothic UI , serif"));
+        // A face name as long as GDI and RichEdit take (31 UTF-16 units), but no longer.
+        assert!(is_valid_font_family(&"a".repeat(limits::MAX_FONT_FACE_LEN)));
+        assert!(!is_valid_font_family(&"a".repeat(limits::MAX_FONT_FACE_LEN + 1)));
+        // Counted in UTF-16 units: 15 surrogate pairs plus one unit is 31; one more pair is 33.
+        assert!(is_valid_font_family(&format!("{}a", "𝔄".repeat(15))));
+        assert!(!is_valid_font_family(&"𝔄".repeat(16)));
+        // Many short candidates still have a cap as a whole.
+        let many = vec!["abc"; limits::MAX_FONT_FAMILY_LEN / 4 + 1].join(",");
+        assert!(many.encode_utf16().count() > limits::MAX_FONT_FAMILY_LEN);
+        assert!(!is_valid_font_family(&many));
+        for bad in [
+            "",
+            " , ",
+            "x; } body { background:url(https://example.com) } a {",
+            "a</style><img src=x>",
+            "A\"B",
+            "A'B",
+            "A\\B",
+            "a\nb",
+            "a\u{7}b",
+            "a{",
+            "a}",
+            "a;b",
+        ] {
+            assert!(!is_valid_font_family(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_font_family_falls_back_to_the_default() {
+        let json = r#"{"preview_font_family": "x; } body { display:none } a {", "editor_font_family": "Consolas"}"#;
+        match parse_settings(json) {
+            Parsed::Partial(s, problems) => {
+                assert_eq!(problems.corrected, vec!["preview_font_family"]);
+                assert!(problems.unreadable.is_empty());
+                assert_eq!(s.preview_font_family, AppSettings::default().preview_font_family);
+                assert_eq!(s.editor_font_family, "Consolas");
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+        let long = format!(r#"{{"editor_font_family": "{}"}}"#, "a".repeat(limits::MAX_FONT_FACE_LEN + 1));
+        assert!(matches!(parse_settings(&long), Parsed::Partial(s, p)
+                if p.corrected == ["editor_font_family"] && s.editor_font_family == AppSettings::default().editor_font_family));
     }
 
     #[test]
@@ -773,8 +925,9 @@ mod tests {
     #[test]
     fn sanitized_fields_are_reported() {
         match parse_settings(r#"{"preview_background_color": "red", "editor_font_size": 20}"#) {
-            Parsed::Partial(s, fields) => {
-                assert_eq!(fields, vec!["preview_background_color"]);
+            Parsed::Partial(s, problems) => {
+                assert_eq!(problems.corrected, vec!["preview_background_color"]);
+                assert!(problems.unreadable.is_empty());
                 assert_eq!(s.editor_font_size, 20.0);
             }
             other => panic!("expected Partial, got {other:?}"),
