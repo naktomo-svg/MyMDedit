@@ -1184,6 +1184,13 @@ impl App {
         theme::set_control_theme(ui.tooltip, dark, "DarkMode_Explorer");
         self.editor().set_background(palette.editor_bg);
         preview::set_background(self, palette.editor_bg);
+        self.repaint_chrome();
+    }
+
+    /// Repaints what the app draws itself — the menu bar, the window, the toolbar buttons —
+    /// after their colors or fonts changed.
+    fn repaint_chrome(&self) {
+        let ui = self.ui.get();
         unsafe {
             let _ = DrawMenuBar(ui.hwnd);
             // Repaint the non-client area too: the menu bar is painted there.
@@ -2787,6 +2794,15 @@ impl App {
         }
     }
 
+    /// The system's UI fonts changed (設定 → アクセシビリティ → テキストのサイズ, or the
+    /// message/menu font). The toolbar, banner, footer and menu bar draw with fonts made
+    /// from them, which otherwise stay as they were until the app restarts.
+    fn on_system_fonts_changed(&self) {
+        self.create_fonts();
+        self.layout();
+        self.repaint_chrome();
+    }
+
     fn on_dpi_changed(&self, dpi: u32, suggested: &RECT) {
         self.update_ui(|ui| ui.dpi = dpi);
         let ui = self.ui.get();
@@ -2961,6 +2977,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             let area = unsafe { win::lparam_string(lparam) };
             if area == "ImmersiveColorSet" && app.current_settings().theme == Theme::System {
                 app.reapply_display();
+            }
+            // wparam: the SystemParametersInfo action that changed. The message and menu
+            // fonts live in the non-client metrics.
+            if wparam.0 == SPI_SETNONCLIENTMETRICS.0 as usize {
+                app.on_system_fonts_changed();
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
