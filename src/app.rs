@@ -678,7 +678,11 @@ impl Drop for ModalScope<'_> {
     fn drop(&mut self) {
         // Freed first: what `then` delivers takes it again for its own prompts.
         drop(self.busy.take());
-        if let Some(then) = self.then.take() {
+        let then = self.then.take();
+        // Unwinding from a panic: no prompts now, and a second panic would abort.
+        if let Some(then) = then
+            && !std::thread::panicking()
+        {
             then();
         }
     }
@@ -2516,8 +2520,8 @@ impl App {
         Some(menu)
     }
 
-    /// The toolbar button's menu. Returns the chosen command, which the caller runs once
-    /// the modal scope is over: run in here, a modal command would be refused.
+    /// The toolbar button's menu. Returns the chosen command, which the caller runs while
+    /// still inside the scope, before what waited on the menu is delivered.
     fn show_dropdown(&self, _modal: &ModalScope, button_id: u16) -> Option<u16> {
         let ui = self.ui.get();
         let index = TOOL_BUTTONS.iter().position(|b| b.id == button_id)?;
@@ -2828,9 +2832,11 @@ impl App {
     /// after the menu's scope is over, so it is refused only if it would nest itself.
     fn dropdown_command(&self, id: u16) {
         let Some(modal) = self.modal_or_beep() else { return };
-        let chosen = self.show_dropdown(&modal, id);
-        drop(modal);
-        match chosen {
+        // The chosen command runs inside the scope, before what arrived while the menu
+        // was up is delivered as `modal` ends: a probe result delivered first could open
+        // another file, and 見出し1 would then land on that file. Every item is a
+        // command without modal UI (one that had it would be refused here, with a beep).
+        match self.show_dropdown(&modal, id) {
             Some(cmd) => self.command(cmd),
             None => self.editor().focus(),
         }
@@ -3229,6 +3235,32 @@ mod tests {
         // Ended without delivering: the guard is freed, the follow-up never runs.
         ModalScope::try_take(&flag, || runs.set(100)).expect("free").release_without_delivering();
         assert_eq!((flag.get(), runs.get()), (false, 2));
+    }
+
+    /// A scope left by a panic frees the guard but delivers nothing: no prompt while
+    /// unwinding, and no second panic (an abort) from inside the follow-up.
+    #[test]
+    fn modal_scope_delivers_nothing_while_unwinding() {
+        let flag = Cell::new(false);
+        let runs = Cell::new(0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1)).expect("free");
+            panic!("inside the modal");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!((flag.get(), runs.get()), (false, 0));
+    }
+
+    /// The toolbar menu's choice runs inside its scope, before what waited on the menu
+    /// is delivered (a delivered probe result can open another file under the choice).
+    #[test]
+    fn a_dropdown_choice_runs_before_the_scope_delivers() {
+        let source = include_str!("app.rs");
+        let start = source.find(concat!("fn dropdown_", "command(")).expect("dropdown_command");
+        let body = &source[start..];
+        let body = &body[..body[3..].find("\n    fn ").map_or(body.len(), |e| e + 3)];
+        assert!(body.contains("self.command(cmd)"), "{body}");
+        assert!(!body.contains(concat!("drop(", "modal)")), "the scope must outlive the chosen command");
     }
 
     /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
