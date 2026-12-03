@@ -12,13 +12,11 @@ use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HRESULT, PCWSTR, w};
+use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 use crate::log;
 use crate::theme::{Palette, fill, set_control_theme};
-use crate::win::{
-    DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, pcwstr, scale, send, wide, window_text,
-};
+use crate::win::{DIALOG_EX_STYLE, DIALOG_STYLE, ID_CANCEL, ID_OK, WindowData, message_font, scale, send, window_text};
 
 const IDC_LINE: i32 = 10;
 
@@ -144,12 +142,12 @@ pub fn show(
     // cannot do its job, so it is not shown (the caller reports it).
     let failed: RefCell<Option<windows::core::Error>> = RefCell::new(None);
     let make = |class: PCWSTR, text: &str, style: u32, ex: u32, id: i32, x: i32, y: i32, cx: i32, cy: i32| -> HWND {
-        let text = wide(text);
+        let text = HSTRING::from(text);
         unsafe {
             let created = CreateWindowExW(
                 WINDOW_EX_STYLE(ex),
                 class,
-                pcwstr(&text),
+                &text,
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
                 s(x),
                 s(y),

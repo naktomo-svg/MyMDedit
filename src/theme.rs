@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, GetMenuBarInfo, GetMenuItemInfoW, GetWindowRect, HMENU, MENUBARINFO, MENUITEMINFOW,
     MIIM_STRING, OBJID_MENU, WM_NCACTIVATE, WM_NCPAINT,
 };
-use windows::core::{BOOL, PCSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, PCSTR, PWSTR, w};
 
 use crate::win::rgb;
 
@@ -292,10 +292,10 @@ pub fn set_title_bar_dark(hwnd: HWND, dark: bool) {
 
 /// Explorer-style visual theme for a control, in the dark variant when `dark`.
 pub fn set_control_theme(hwnd: HWND, dark: bool, dark_class: &str) {
-    let class = crate::win::wide(if dark { dark_class } else { "Explorer" });
+    let class = HSTRING::from(if dark { dark_class } else { "Explorer" });
     allow_dark_for_window(hwnd, dark);
     unsafe {
-        crate::log::if_err("SetWindowTheme", SetWindowTheme(hwnd, crate::win::pcwstr(&class), None));
+        crate::log::if_err("SetWindowTheme", SetWindowTheme(hwnd, &class, None));
     }
 }
 
