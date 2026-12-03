@@ -18,10 +18,6 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
-use windows::Win32::UI::Controls::Dialogs::{
-    CommDlgExtendedError, FINDMSGSTRINGW, FINDREPLACE_FLAGS, FINDREPLACEW, FR_DIALOGTERM, FR_DOWN, FR_FINDNEXT,
-    FR_MATCHCASE, FR_REPLACE, FR_REPLACEALL, FR_WHOLEWORD, FindTextW, ReplaceTextW,
-};
 use windows::Win32::UI::Controls::RichEdit::{EN_DROPFILES, ENDROPFILES};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, NMHDR, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
@@ -46,7 +42,6 @@ use crate::log;
 use crate::md_ops::{self, Edit};
 use crate::preview::{self, Preview};
 use crate::render;
-use crate::search;
 use crate::settings::{self, AppSettings, SettingsStore, Theme};
 use crate::settings_dialog;
 use crate::theme::{self, Palette, fill};
@@ -323,7 +318,6 @@ pub struct Ui {
     buttons: [HWND; TOOL_BUTTON_COUNT],
     file_menu: HMENU,
     accel: HACCEL,
-    find_dialog: HWND,
     dpi: u32,
     fonts: Fonts,
 }
@@ -359,7 +353,6 @@ pub struct State {
     layout: Layout,
     installed_fonts: Vec<String>,
     icon_face: &'static str,
-    find_is_replace: bool,
     /// The folder a recent-folder click is waiting on the background probe for.
     probing_folder: Option<String>,
 }
@@ -621,13 +614,8 @@ mod doc_state {
 
 use doc_state::{DiskAction, DocState};
 
-/// Find/replace dialog data. Leaked once: the modeless common dialog keeps pointers
-/// into it for as long as it is open.
-struct FindData {
-    fr: FINDREPLACEW,
-    find: [u16; 512],
-    replace: [u16; 512],
-}
+mod find;
+use find::FindState;
 
 /// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
 /// leave it set — a stuck `busy` refuses every later modal command and every close.
@@ -731,8 +719,8 @@ pub struct App {
     scroll_timer_on: Cell<bool>,
     /// Ctrl+wheel movement not yet worth a whole zoom step.
     wheel_accum: Cell<i32>,
-    find: Cell<*mut FindData>,
-    find_message: Cell<u32>,
+    /// The find/replace dialog (`find`).
+    find: FindState,
     /// Results of the background folder probe. The window message is only a doorbell:
     /// the payload never travels in lparam, so a forged or duplicated message can't hand
     /// the UI thread a pointer to free.
@@ -801,7 +789,6 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             layout: Layout::default(),
             installed_fonts,
             icon_face,
-            find_is_replace: false,
             probing_folder: None,
         }),
         preview: RefCell::new(Preview::default()),
@@ -814,8 +801,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         wheel_accum: Cell::new(0),
         render_pending: Cell::new(false),
         scroll_timer_on: Cell::new(false),
-        find: Cell::new(std::ptr::null_mut()),
-        find_message: Cell::new(0),
+        find: FindState::default(),
         probe_tx,
         probe_rx,
         pending_probe: RefCell::new(None),
@@ -867,7 +853,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
                 }
                 _ => {}
             }
-            let find = app.ui.get().find_dialog;
+            let find = app.find.dialog();
             if !find.is_invalid() && IsDialogMessageW(find, &msg).as_bool() {
                 continue;
             }
@@ -1074,12 +1060,7 @@ impl App {
                 .collect();
             let accel = CreateAcceleratorTableW(&accels)?;
 
-            let find_message = RegisterWindowMessageW(FINDMSGSTRINGW);
-            self.find_message.set(find_message);
-            // Leaked, and only ever reached through this raw pointer (see show_find).
-            let find =
-                Box::into_raw(Box::new(FindData { fr: FINDREPLACEW::default(), find: [0; 512], replace: [0; 512] }));
-            self.find.set(find);
+            self.find.init();
 
             self.ui.set(Ui {
                 hwnd,
@@ -1089,7 +1070,6 @@ impl App {
                 buttons,
                 file_menu: GetSubMenu(menu, 0),
                 accel,
-                find_dialog: HWND::default(),
                 dpi,
                 fonts: Fonts::default(),
             });
@@ -2594,164 +2574,12 @@ impl App {
         self.report_error("OpenUrl", &format!("ブラウザでページを開けませんでした: {}", page.url()), Some(e));
     }
 
-    // ---- find / replace --------------------------------------------------------------
-
-    fn show_find(&self, replace: bool) {
-        let ui = self.ui.get();
-        if !ui.find_dialog.is_invalid() {
-            if self.state.borrow().find_is_replace == replace {
-                unsafe {
-                    let _ = SetFocus(Some(ui.find_dialog));
-                }
-                return;
-            }
-            unsafe {
-                if let Err(e) = DestroyWindow(ui.find_dialog) {
-                    log::error("DestroyWindow find dialog", &e);
-                }
-            }
-            // Forget it now: should the new dialog fail, a dead handle left here would be
-            // "focused" by every later Ctrl+F instead of a new one being made.
-            self.update_ui(|ui| ui.find_dialog = HWND::default());
-        }
-        // Never a reference to FindData: the dialog writes through the pointers handed to
-        // it below for as long as it is open, and a `&mut` they were derived from would be
-        // invalidated (under the aliasing rules) by the next read of the same memory, after
-        // which the dialog's writes are undefined behaviour. Raw pointers from the one
-        // allocation are all of equal standing.
-        let data = self.find.get();
-        const BUF: usize = 512;
-        // Seed the search box with a short single-line selection.
-        // Without the text the dialog opens unseeded, with the previous search string.
-        let (text, start, len) =
-            self.editor().text_and_selection().inspect_err(|e| log::error("show_find", e)).unwrap_or_default();
-        if len > 0 && len < BUF {
-            let sel = &text[start..start + len];
-            if !sel.iter().any(|&c| line_endings::is_break(c)) {
-                let mut seeded = [0u16; BUF];
-                seeded[..len].copy_from_slice(sel);
-                unsafe { (&raw mut (*data).find).write(seeded) };
-            }
-        }
-        let old_flags = unsafe { (*data).fr.Flags };
-        let flags = if old_flags.0 == 0 { FR_DOWN } else { old_flags & (FR_DOWN | FR_MATCHCASE | FR_WHOLEWORD) };
-        let fr = unsafe { &raw mut (*data).fr };
-        unsafe {
-            fr.write(FINDREPLACEW {
-                lStructSize: size_of::<FINDREPLACEW>() as u32,
-                hwndOwner: ui.hwnd,
-                Flags: flags,
-                lpstrFindWhat: PWSTR((&raw mut (*data).find).cast()),
-                lpstrReplaceWith: PWSTR((&raw mut (*data).replace).cast()),
-                wFindWhatLen: BUF as u16,
-                wReplaceWithLen: BUF as u16,
-                ..Default::default()
-            });
-        }
-        let dialog = unsafe { if replace { ReplaceTextW(fr) } else { FindTextW(fr) } };
-        if dialog.is_invalid() {
-            let code = unsafe { CommDlgExtendedError() };
-            // The user asked for this dialog; its absence needs explaining, like the others'.
-            self.report_error(
-                "FindTextW",
-                if replace {
-                    "置換ダイアログを表示できませんでした。"
-                } else {
-                    "検索ダイアログを表示できませんでした。"
-                },
-                Some(&format!("could not create the dialog: CommDlgExtendedError={}", code.0)),
-            );
-            return;
-        }
-        self.state.borrow_mut().find_is_replace = replace;
-        self.update_ui(|ui| ui.find_dialog = dialog);
-    }
-
-    fn find_message_box(&self, _modal: &ModalScope, text: &str) {
-        let owner = self.ui.get().find_dialog;
-        let owner = if owner.is_invalid() { self.hwnd() } else { owner };
-        win::message_box(Some(owner), text, MB_OK | MB_ICONINFORMATION);
-    }
+    // ---- find / replace: `find` ------------------------------------------------------
 
     fn select_and_reveal(&self, start: usize, len: usize) {
         let editor = self.editor();
         editor.set_selection(start, len);
         editor.scroll_caret();
-    }
-
-    fn on_find_message(&self) {
-        // Copy everything out first: the message boxes below run a modal loop in which the
-        // dialog (or show_find) can rewrite FindData. Read through the raw pointer, never
-        // a reference (see show_find).
-        let (flags, query, replacement): (FINDREPLACE_FLAGS, Vec<u16>, Vec<u16>) = unsafe {
-            let data = self.find.get();
-            let (find, replace) = ((&raw const (*data).find).read(), (&raw const (*data).replace).read());
-            let cut = |b: &[u16]| b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec();
-            ((*data).fr.Flags, cut(&find), cut(&replace))
-        };
-        if flags.contains(FR_DIALOGTERM) {
-            self.update_ui(|ui| ui.find_dialog = HWND::default());
-            return;
-        }
-        // The find dialog is modeless and its own top-level window, so a modal of ours
-        // does not disable it. Acting now would change the text under that modal (行へ移動
-        // has already counted the lines; the reload prompt has already read `dirty`).
-        // Its message boxes are modals too, so it takes `busy` like any modal command.
-        let Some(modal) = self.modal_or_beep() else { return };
-        self.find_or_replace(&modal, flags, query, replacement);
-    }
-
-    fn find_or_replace(&self, modal: &ModalScope, flags: FINDREPLACE_FLAGS, query: Vec<u16>, replacement: Vec<u16>) {
-        let case = flags.contains(FR_MATCHCASE);
-        let whole = flags.contains(FR_WHOLEWORD);
-        let editor = self.editor();
-        if query.is_empty() {
-            self.find_message_box(modal, "検索する文字列を入力してください");
-            return;
-        }
-
-        // Matches found in part of the text would replace or select the wrong ranges:
-        // without the whole text, find and replace do nothing.
-        if flags.contains(FR_REPLACEALL) {
-            let Ok(text) = editor.text().inspect_err(|e| log::error("find_or_replace", e)) else { return };
-            let matches = search::find_all(&text, &query, case, whole);
-            let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
-                self.find_message_box(modal, "一致する文字列が見つかりませんでした");
-                return;
-            };
-            // One replacement over the span covering every match: one undo step, one
-            // re-render.
-            editor.set_selection(start, end - start);
-            editor.replace_selection(&new);
-            self.find_message_box(modal, &format!("{}件を置換しました", matches.len()));
-            return;
-        }
-
-        if flags.contains(FR_REPLACE) {
-            let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("find_or_replace", e))
-            else {
-                return;
-            };
-            if len > 0 && search::is_match_at(&text, start, len, &query, case, whole) {
-                editor.replace_selection(&replacement);
-                editor.set_selection(start + replacement.len(), 0);
-            }
-        }
-
-        let Ok((text, start, len)) = editor.text_and_selection().inspect_err(|e| log::error("find_or_replace", e))
-        else {
-            return;
-        };
-        let matches = search::find_all(&text, &query, case, whole);
-        let found = if flags.contains(FR_FINDNEXT) && !flags.contains(FR_DOWN) {
-            search::previous(&matches, start)
-        } else {
-            search::next(&matches, start + len)
-        };
-        match found {
-            Some(i) => self.select_and_reveal(i, query.len()),
-            None => self.find_message_box(modal, "見つかりませんでした"),
-        }
     }
 
     // ---- dispatch --------------------------------------------------------------------
@@ -2889,11 +2717,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     {
         return r;
     }
-    if msg == app.find_message.get() && msg != 0 {
-        // Only our own FINDREPLACEW: another process can post this registered message
-        // with any lparam, and it is about to be dereferenced.
-        let ours = unsafe { &raw const (*app.find.get()).fr };
-        if lparam.0 as *const FINDREPLACEW == ours {
+    if app.find.is_message(msg) {
+        // Only our own FINDREPLACEW (`FindState::is_ours`).
+        if app.find.is_ours(lparam) {
             app.on_find_message();
         }
         return LRESULT(0);
@@ -3207,6 +3033,12 @@ mod tests {
     use super::{Busy, ModalScope, SuppressDirty, push_banner_message};
     use std::cell::Cell;
 
+    /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
+    /// count across all of them, so moving code into a child module cannot hide it.
+    fn all_sources() -> String {
+        [include_str!("app.rs"), include_str!("app/find.rs")].concat()
+    }
+
     /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
     /// takes the guard itself), however the scope ends; a refused scope runs nothing.
     #[test]
@@ -3267,7 +3099,7 @@ mod tests {
     /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
     #[test]
     fn deferred_work_is_delivered_by_the_scope_only() {
-        let source = include_str!("app.rs");
+        let source = &all_sources();
         let by_hand = source.matches(concat!("drop(", "busy)")).count();
         assert_eq!(by_hand, 0, "end the modal by dropping its ModalScope");
         let calls = source.matches(concat!(".deliver_", "deferred()")).count();
@@ -3375,7 +3207,7 @@ mod tests {
     /// write is `create_window`'s first one.
     #[test]
     fn ui_is_written_back_only_by_update_ui() {
-        let writes = include_str!("app.rs").matches(concat!(".ui", ".set(")).count();
+        let writes = all_sources().matches(concat!(".ui", ".set(")).count();
         assert_eq!(writes, 2, "write `ui` through `App::update_ui`, not a get/set pair");
     }
 
