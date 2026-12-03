@@ -85,6 +85,13 @@ pub enum ReadError {
     /// text API the editor uses stops at the first NUL, so the rest would be silently
     /// dropped from view — and then from the file on the next save.
     ContainsNul,
+    /// Decodes fine but contains `ch` (first seen on 1-based `line`), which RichEdit swaps
+    /// for another character of the same length — so the editor's length check cannot see
+    /// it, and saving would write the substitute over the original.
+    EditorReplaces {
+        ch: char,
+        line: usize,
+    },
 }
 
 impl Charset {
@@ -110,8 +117,52 @@ impl fmt::Display for ReadError {
                 c.label()
             ),
             ReadError::ContainsNul => f.write_str(CONTAINS_NUL_MESSAGE),
+            ReadError::EditorReplaces { ch, line } => write!(
+                f,
+                "このファイルには {}(U+{:04X})が含まれているため開けません({line} 行目)。エディタがこの文字を別の文字に置き換えるため、保存するとファイルの中身が変わってしまいます。ファイルは変更していません。",
+                replaced_char_name(*ch),
+                *ch as u32
+            ),
         }
     }
+}
+
+/// Whether RichEdit swaps `c` for another character of the same length when it is put in
+/// with `EM_SETTEXTEX` and read back with `EM_GETTEXTEX` (plain-text mode, as `editor.rs`
+/// creates it). Found by probing the real control with every code point except U+0000,
+/// U+000D and surrogates (Windows 11, Msftedit.dll, 2026-12): U+2028 comes back as `\v`,
+/// U+2029 as `\r`, and all the rest as a space. U+000A also comes back as `\r`, but the
+/// editor never sees one — `editor::editor_units` turns every line break into `\r` first and
+/// saving restores the file's own. The length is unchanged, so the editor's length check
+/// cannot catch any of these; the file is refused instead.
+pub fn editor_replaces(c: char) -> bool {
+    matches!(c, '\u{0007}' | '\u{2028}' | '\u{2029}' | '\u{FDD0}'..='\u{FDEF}' | '\u{FFF9}'..='\u{FFFF}')
+}
+
+/// Every name is the Japanese name, a space, then the Unicode name (or alias, for BEL).
+/// Noncharacters have no Unicode name; NONCHARACTER is their category.
+fn replaced_char_name(c: char) -> &'static str {
+    match c {
+        '\u{0007}' => "ベル文字 BEL",
+        '\u{2028}' => "行区切り文字 LINE SEPARATOR",
+        '\u{2029}' => "段落区切り文字 PARAGRAPH SEPARATOR",
+        '\u{FFF9}' => "行間注釈の始まり INTERLINEAR ANNOTATION ANCHOR",
+        '\u{FFFA}' => "行間注釈の区切り INTERLINEAR ANNOTATION SEPARATOR",
+        '\u{FFFB}' => "行間注釈の終わり INTERLINEAR ANNOTATION TERMINATOR",
+        '\u{FFFC}' => "オブジェクト置換文字 OBJECT REPLACEMENT CHARACTER",
+        '\u{FFFD}' => "置換文字 REPLACEMENT CHARACTER",
+        _ => "非文字 NONCHARACTER",
+    }
+}
+
+/// The first character in `text` that `editor_replaces`, with its 1-based line, counted by
+/// `line_endings::count_lines` (CRLF, LF and a lone CR each end one).
+fn first_editor_replaced(text: &str) -> Option<(char, usize)> {
+    let (at, ch) = text.char_indices().find(|&(_, c)| editor_replaces(c))?;
+    // Only on the way to refusing the file, so the UTF-16 copy of the prefix costs nothing
+    // that matters. The prefix ends before `ch`, so it never splits a CRLF.
+    let before: Vec<u16> = text[..at].encode_utf16().collect();
+    Some((ch, line_endings::count_lines(&before)))
 }
 
 /// The editor's UTF-16 as a String. A lone surrogate (pasteable, already corrupt) cannot
@@ -176,6 +227,9 @@ pub fn decode(mut bytes: Vec<u8>) -> Result<(String, DocumentFormat), ReadError>
     // Checked after decoding, so it covers every charset — UTF-16/32 decode NUL too.
     if text.contains('\0') {
         return Err(ReadError::ContainsNul);
+    }
+    if let Some((ch, line)) = first_editor_replaced(&text) {
+        return Err(ReadError::EditorReplaces { ch, line });
     }
     format.line_ending = line_endings::detect(&text);
     Ok((text, format))
@@ -624,6 +678,82 @@ mod tests {
         // BOM-less UTF-16LE "ab": valid UTF-8 byte-wise, but the editor would cut it at the NUL.
         assert!(decode(b"a\0b\0".to_vec()).is_err());
         assert!(decode(b"x\0y".to_vec()).is_err());
+    }
+
+    /// Every character RichEdit was seen to swap for another of the same length (probed on
+    /// the real control: EM_SETTEXTEX then EM_GETTEXTEX, every code point but U+0000/U+000D
+    /// and surrogates). Opening and saving would silently write the substitute instead.
+    const EDITOR_REPLACED: &[(char, char)] =
+        &[('\u{0007}', '\u{0007}'), ('\u{2028}', '\u{2029}'), ('\u{FDD0}', '\u{FDEF}'), ('\u{FFF9}', '\u{FFFF}')];
+
+    #[test]
+    fn rejects_every_character_the_editor_replaces() {
+        for &(lo, hi) in EDITOR_REPLACED {
+            for ch in lo..=hi {
+                let e = decode(format!("a{ch}b").into_bytes()).unwrap_err();
+                assert!(
+                    matches!(e, ReadError::EditorReplaces { ch: c, line: 1 } if c == ch),
+                    "U+{:04X}: {e:?}",
+                    ch as u32
+                );
+                assert!(e.to_string().contains(&format!("U+{:04X}", ch as u32)), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_neighbours_of_characters_the_editor_replaces() {
+        // Each range's neighbours, and characters RichEdit handles in ways that look close
+        // (VT is its own "line break" and comes back as itself; U+FEFF mid-text; a
+        // supplementary-plane noncharacter, which it keeps).
+        for ch in [
+            '\u{0006}',
+            '\u{0008}',
+            '\u{000B}',
+            '\u{2027}',
+            '\u{202A}',
+            '\u{FDCF}',
+            '\u{FDF0}',
+            '\u{FFF8}',
+            '\u{FEFF}',
+            '\u{1FFFE}',
+            '😀',
+        ] {
+            let text = format!("a{ch}b");
+            assert_eq!(decode(text.clone().into_bytes()).unwrap().0, text, "U+{:04X}", ch as u32);
+        }
+    }
+
+    #[test]
+    fn a_character_the_editor_replaces_is_found_next_to_a_surrogate_pair() {
+        for text in ["😀\u{2028}", "\u{2028}😀", "😀\u{FFFC}😀"] {
+            assert!(matches!(decode(text.as_bytes().to_vec()), Err(ReadError::EditorReplaces { .. })), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_character_the_editor_replaces_is_refused_in_every_charset() {
+        let text = "x\u{2029}y";
+        for format in [
+            DocumentFormat { charset: Charset::Utf8, has_bom: true, line_ending: LineEnding::Crlf },
+            DocumentFormat { charset: Charset::Utf16Le, has_bom: true, line_ending: LineEnding::Crlf },
+            DocumentFormat { charset: Charset::Utf16Be, has_bom: true, line_ending: LineEnding::Crlf },
+            DocumentFormat { charset: Charset::Utf32Le, has_bom: true, line_ending: LineEnding::Crlf },
+            DocumentFormat { charset: Charset::Utf32Be, has_bom: true, line_ending: LineEnding::Crlf },
+        ] {
+            let e = decode(encode(text, &format)).unwrap_err();
+            assert!(matches!(e, ReadError::EditorReplaces { ch: '\u{2029}', line: 1 }), "{format:?}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn a_character_the_editor_replaces_is_reported_with_its_line() {
+        // CRLF, LF and CR each end one line; the first offending character is the one named.
+        let e = decode("a\r\nb\nc\rd\u{FFFC}\u{2028}".as_bytes().to_vec()).unwrap_err();
+        assert!(matches!(e, ReadError::EditorReplaces { ch: '\u{FFFC}', line: 4 }), "{e:?}");
+        let message = e.to_string();
+        assert!(message.contains("U+FFFC") && message.contains("4 行目"), "{message}");
+        assert!(message.contains("ファイルは変更していません"), "{message}");
     }
 
     #[test]

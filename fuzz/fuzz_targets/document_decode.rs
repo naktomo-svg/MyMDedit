@@ -7,6 +7,8 @@ use mymdedit_fuzz::document;
 fuzz_target!(|data: &[u8]| {
     if let Ok((text, format)) = document::decode(data.to_vec()) {
         assert!(!text.contains('\0'));
+        // Nothing the editor would silently swap for another character gets in either.
+        assert!(!text.chars().any(document::editor_replaces));
         assert_eq!(document::encode(&text, &format), data, "round trip changed the bytes");
     }
 });
