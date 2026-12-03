@@ -139,27 +139,30 @@ pub fn editor_replaces(c: char) -> bool {
     matches!(c, '\u{0007}' | '\u{2028}' | '\u{2029}' | '\u{FDD0}'..='\u{FDEF}' | '\u{FFF9}'..='\u{FFFF}')
 }
 
+/// Every name is the Japanese name, a space, then the Unicode name (or alias, for BEL).
+/// Noncharacters have no Unicode name; NONCHARACTER is their category.
 fn replaced_char_name(c: char) -> &'static str {
     match c {
         '\u{0007}' => "ベル文字 BEL",
         '\u{2028}' => "行区切り文字 LINE SEPARATOR",
         '\u{2029}' => "段落区切り文字 PARAGRAPH SEPARATOR",
-        '\u{FFF9}' => "INTERLINEAR ANNOTATION ANCHOR",
-        '\u{FFFA}' => "INTERLINEAR ANNOTATION SEPARATOR",
-        '\u{FFFB}' => "INTERLINEAR ANNOTATION TERMINATOR",
-        '\u{FFFC}' => "OBJECT REPLACEMENT CHARACTER",
+        '\u{FFF9}' => "行間注釈の始まり INTERLINEAR ANNOTATION ANCHOR",
+        '\u{FFFA}' => "行間注釈の区切り INTERLINEAR ANNOTATION SEPARATOR",
+        '\u{FFFB}' => "行間注釈の終わり INTERLINEAR ANNOTATION TERMINATOR",
+        '\u{FFFC}' => "オブジェクト置換文字 OBJECT REPLACEMENT CHARACTER",
         '\u{FFFD}' => "置換文字 REPLACEMENT CHARACTER",
-        _ => "非文字 (noncharacter)",
+        _ => "非文字 NONCHARACTER",
     }
 }
 
-/// The first character in `text` that `editor_replaces`, with its 1-based line (CRLF, LF and
-/// a lone CR each end one).
+/// The first character in `text` that `editor_replaces`, with its 1-based line, counted by
+/// `line_endings::count_lines` (CRLF, LF and a lone CR each end one).
 fn first_editor_replaced(text: &str) -> Option<(char, usize)> {
     let (at, ch) = text.char_indices().find(|&(_, c)| editor_replaces(c))?;
-    let before = &text[..at];
-    let breaks = before.matches('\n').count() + before.matches('\r').count() - before.matches("\r\n").count();
-    Some((ch, breaks + 1))
+    // Only on the way to refusing the file, so the UTF-16 copy of the prefix costs nothing
+    // that matters. The prefix ends before `ch`, so it never splits a CRLF.
+    let before: Vec<u16> = text[..at].encode_utf16().collect();
+    Some((ch, line_endings::count_lines(&before)))
 }
 
 /// The editor's UTF-16 as a String. A lone surrogate (pasteable, already corrupt) cannot
