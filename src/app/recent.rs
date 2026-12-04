@@ -18,12 +18,30 @@ use windows::core::PWSTR;
 
 use super::{App, ID_EXIT, ID_RECENT_BASE, ID_RECENT_END, ID_RECENT_SEPARATOR, ModalScope, beep, spawn_worker};
 use crate::dialogs;
+use crate::document;
 use crate::log;
 use crate::settings;
 use crate::win::{WM_APP_FOLDER_PROBED, wide};
 
 /// A probe's result: the folder it listed, and whether that worked.
-type ProbeResult = (String, std::io::Result<()>);
+type ProbeResult = (String, Result<(), ProbeFailure>);
+
+/// Why a folder could not be listed, and whether that means it is gone. Decided on the
+/// probe's thread: telling "gone" from "out of reach" can mean looking at the drive or
+/// share as well, which blocks just as the listing does.
+pub(super) struct ProbeFailure {
+    error: std::io::Error,
+    gone: bool,
+}
+
+/// Lists `folder` far enough to know it can be listed: one entry is enough, and an empty
+/// folder is a perfectly good folder; only the error matters. Blocks for as long as an
+/// unreachable network path takes, so never on the UI thread.
+fn probe_folder(folder: &Path) -> Result<(), ProbeFailure> {
+    std::fs::read_dir(folder)
+        .and_then(|mut it| it.next().transpose().map(|_| ()))
+        .map_err(|error| ProbeFailure { gone: document::is_gone(&error, folder), error })
+}
 
 /// The background folder probe.
 pub(super) struct RecentState {
@@ -151,9 +169,7 @@ impl App {
         let tx = self.recent.tx.clone();
         let shown = folder.clone();
         let spawned = spawn_worker("FolderProbe", move || {
-            // Listing must actually be attempted: one entry is enough. An empty folder
-            // is a perfectly good folder; only the error matters.
-            let result = std::fs::read_dir(&folder).and_then(|mut it| it.next().transpose().map(|_| ()));
+            let result = probe_folder(Path::new(&folder));
             if tx.send((folder, result)).is_err() {
                 return; // The app is gone.
             }
@@ -187,10 +203,11 @@ impl App {
         found
     }
 
-    /// Step 2: the probe's verdict. Only "not found" drops the entry; access denied or
-    /// a disconnected drive are likely temporary and the entry is the way back. A verdict
-    /// on a folder that is no longer the one being probed is stale and dropped.
-    pub(super) fn on_folder_probed(&self, modal: &ModalScope, probed: &str, result: std::io::Result<()>) {
+    /// Step 2: the probe's verdict. Only "gone" (`document::is_gone`, decided by the probe)
+    /// drops the entry; access denied or an unreachable drive or share are likely
+    /// temporary and the entry is the way back. A verdict on a folder that is no longer
+    /// the one being probed is stale and dropped.
+    pub(super) fn on_folder_probed(&self, modal: &ModalScope, probed: &str, result: Result<(), ProbeFailure>) {
         let folder = {
             let mut probing = self.recent.probing.borrow_mut();
             if probing.as_deref() != Some(probed) {
@@ -206,28 +223,28 @@ impl App {
         match result {
             Ok(()) => {}
             // Not `ErrorKind::NotFound`: an unreachable UNC path (ERROR_BAD_NETPATH) is one too.
-            Err(e) if crate::document::is_gone(&e) => {
+            Err(ProbeFailure { error, gone: true }) => {
                 self.report_error(
                     "OpenFromFolder",
                     &format!("このフォルダは見つかりません: {folder}（最近使ったフォルダから削除しました）"),
-                    Some(&e),
+                    Some(&error),
                 );
                 self.remove_recent_folder(&folder);
                 return;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(ProbeFailure { error, .. }) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 self.report_error(
                     "OpenFromFolder",
                     &format!("このフォルダにアクセスする権限がありません: {folder}"),
-                    Some(&e),
+                    Some(&error),
                 );
                 return;
             }
-            Err(e) => {
+            Err(ProbeFailure { error, .. }) => {
                 self.report_error(
                     "OpenFromFolder",
                     &format!("このフォルダを読み取れませんでした: {folder}（ネットワークドライブが切断されている可能性があります）"),
-                    Some(&e),
+                    Some(&error),
                 );
                 return;
             }
@@ -247,5 +264,30 @@ impl App {
                 Some(&e),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_lists_passes_the_probe() {
+        assert!(probe_folder(&std::env::temp_dir()).is_ok());
+    }
+
+    #[test]
+    fn a_deleted_folder_is_gone() {
+        let folder = std::env::temp_dir().join(format!("mymdedit-recent-gone-{}", std::process::id()));
+        assert!(probe_folder(&folder).is_err_and(|f| f.gone));
+    }
+
+    /// The probe says 3 (path not found) here, as for a deleted folder; the entry must stay.
+    #[test]
+    fn a_folder_on_a_drive_that_is_not_there_is_not_gone() {
+        let folder = document::tests::unused_drive().join("notes");
+        let failure = probe_folder(&folder).expect_err("no drive, no listing");
+        assert_eq!(failure.error.raw_os_error(), Some(3));
+        assert!(!failure.gone);
     }
 }

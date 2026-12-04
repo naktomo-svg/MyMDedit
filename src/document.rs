@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::{
@@ -333,17 +333,70 @@ pub enum DiskChange {
     Missing,
 }
 
-/// Whether `e` says the path itself does not exist, as opposed to the place it lives in
-/// being out of reach. `ErrorKind::NotFound` alone cannot tell: std maps ERROR_BAD_NETPATH
-/// (an unreachable server), ERROR_BAD_NET_NAME (a share that does not answer) and
-/// ERROR_INVALID_DRIVE (a drive letter not there right now) to it as well, and acting on
-/// those as "deleted" drops a recent folder or reports a document deleted because the
-/// network is down. So the OS code decides, and only "no such file / folder" counts;
-/// anything else is treated as a failure that may well pass.
-pub fn is_gone(e: &io::Error) -> bool {
+/// Whether `e` is the OS saying "no such file or folder" (ERROR_FILE_NOT_FOUND,
+/// ERROR_PATH_NOT_FOUND). `ErrorKind::NotFound` is wider: std maps ERROR_BAD_NETPATH (an
+/// unreachable server), ERROR_BAD_NET_NAME (a share that does not answer) and
+/// ERROR_INVALID_DRIVE to it as well, and those say nothing about the path itself. Without
+/// an OS code, the kind is all there is.
+///
+/// Not the whole answer to "is it gone": a drive letter with no drive behind it (removed,
+/// or a mapped drive that is disconnected) also answers ERROR_PATH_NOT_FOUND. That is
+/// `is_gone`.
+pub fn says_not_there(e: &io::Error) -> bool {
     match e.raw_os_error() {
         Some(code) => matches!(WIN32_ERROR(code as u32), ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND),
         None => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// The root `path` lives under: `C:\`, `\\server\share\`, `\\?\C:\`, `\\?\UNC\server\share\`.
+/// `None` when there is no root to look at: a relative path, a drive-relative one (`C:d`)
+/// or a root-relative one (`\d`), whose root depends on the working directory.
+pub fn path_root(path: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else { return None };
+    // `\\?\UNC\server\share` with no trailing separator has no RootDir, yet names a share.
+    let share = matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..));
+    if !share && parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let mut root = PathBuf::from(prefix.as_os_str());
+    root.push(Component::RootDir);
+    Some(root)
+}
+
+/// `is_gone`, with the look at the root handed in (`root_reachable`), so the decision can
+/// be tested without a drive or a network. The root is looked at only when `e` says "not
+/// there": every other error is decided without it, and a share that is down blocks.
+pub fn is_gone_with(e: &io::Error, path: &Path, root_reachable: impl FnOnce(&Path) -> bool) -> bool {
+    if !says_not_there(e) {
+        return false;
+    }
+    match path_root(path) {
+        Some(root) => root_reachable(&root),
+        None => true,
+    }
+}
+
+/// Whether the failure `e` on `path` means the path does not exist, as opposed to its
+/// drive or share being out of reach right now. Callers act on it destructively (drop a
+/// recent folder, report the document deleted, take settings as never written), so
+/// anything that may well pass must not count: only the OS saying "no such file or
+/// folder" (`says_not_there`), and then only if the root of `path` — the drive or the
+/// share — answers. A drive letter with nothing behind it answers ERROR_PATH_NOT_FOUND
+/// for everything on it, deleted or not.
+///
+/// May touch the disk (the root), and only for "not there" errors; on a local drive that
+/// is quick, but call it where the failed access itself was acceptable to block on.
+pub fn is_gone(e: &io::Error, path: &Path) -> bool {
+    is_gone_with(e, path, root_reachable)
+}
+
+/// Whether the drive or share at `root` answers at all. Access denied is an answer.
+fn root_reachable(root: &Path) -> bool {
+    match fs::metadata(root) {
+        Ok(_) => true,
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
     }
 }
 
@@ -351,11 +404,13 @@ pub fn is_gone(e: &io::Error) -> bool {
 /// being gone (a dropped network drive, a sharing violation) counts as unchanged: there
 /// is nothing the user could do about it, and asking again on every activation would nag.
 /// "Gone" is `is_gone`, not `ErrorKind::NotFound`, which an unreachable share also reports.
+/// Runs on a worker thread (`app/disk_check.rs`): the stat, and the look at the root
+/// `is_gone` may add, can block.
 pub fn check_disk(path: &Path, recorded: FileStamp) -> DiskChange {
     match stamp(path) {
         Ok(now) if now == recorded => DiskChange::Unchanged,
         Ok(now) => DiskChange::Modified(now),
-        Err(e) if is_gone(&e) => DiskChange::Missing,
+        Err(e) if is_gone(&e, path) => DiskChange::Missing,
         Err(e) => {
             log::error(&format!("check_disk({})", path.display()), &e);
             DiskChange::Unchanged
@@ -538,36 +593,100 @@ pub fn random_u64() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// std maps ERROR_BAD_NETPATH (53) and ERROR_BAD_NET_NAME (67) to `NotFound` too, so a
     /// share that cannot be reached right now must not be taken for a deleted path.
     #[test]
-    fn only_a_real_absence_counts_as_gone() {
+    fn only_no_such_file_or_folder_says_not_there() {
         for code in [2, 3] {
-            assert!(is_gone(&io::Error::from_raw_os_error(code)), "{code}");
+            assert!(says_not_there(&io::Error::from_raw_os_error(code)), "{code}");
         }
         // 15 ERROR_INVALID_DRIVE, 51 ERROR_REM_NOT_LIST, 53 ERROR_BAD_NETPATH, 54 ERROR_NETWORK_BUSY,
         // 59 ERROR_UNEXP_NET_ERR, 64 ERROR_NETNAME_DELETED, 67 ERROR_BAD_NET_NAME,
         // 1222 ERROR_NO_NETWORK, 1231 ERROR_NETWORK_UNREACHABLE, 1232 ERROR_HOST_UNREACHABLE,
         // 5 ERROR_ACCESS_DENIED, 32 ERROR_SHARING_VIOLATION.
         for code in [15, 51, 53, 54, 59, 64, 67, 1222, 1231, 1232, 5, 32] {
-            assert!(!is_gone(&io::Error::from_raw_os_error(code)), "{code}");
+            assert!(!says_not_there(&io::Error::from_raw_os_error(code)), "{code}");
         }
         // No OS code to go by: the kind is all there is.
-        assert!(is_gone(&io::Error::from(io::ErrorKind::NotFound)));
-        assert!(!is_gone(&io::Error::from(io::ErrorKind::PermissionDenied)));
-        assert!(!is_gone(&io::Error::other("x")));
+        assert!(says_not_there(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(!says_not_there(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!says_not_there(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn the_root_of_a_path() {
+        let root = |p: &str| path_root(Path::new(p)).map(|r| r.to_string_lossy().into_owned());
+        assert_eq!(root(r"C:\d\a.md").as_deref(), Some(r"C:\"));
+        assert_eq!(root(r"C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(root(r"\\server\share\d\a.md").as_deref(), Some(r"\\server\share\"));
+        assert_eq!(root(r"\\server\share").as_deref(), Some(r"\\server\share\"));
+        assert_eq!(root(r"\\?\C:\d\a.md").as_deref(), Some(r"\\?\C:\"));
+        assert_eq!(root(r"\\?\UNC\server\share\d").as_deref(), Some(r"\\?\UNC\server\share\"));
+        // Verbatim UNC without a trailing separator has no RootDir component; the share is the root.
+        assert_eq!(root(r"\\?\UNC\server\share").as_deref(), Some(r"\\?\UNC\server\share\"));
+        // No root to look at: relative, drive-relative, root-relative.
+        assert_eq!(root(r"d\a.md"), None);
+        assert_eq!(root(r"C:d\a.md"), None);
+        assert_eq!(root(r"\d\a.md"), None);
+        assert_eq!(root(""), None);
+    }
+
+    #[test]
+    fn not_there_is_gone_only_where_the_root_answers() {
+        let not_there = io::Error::from_raw_os_error(3);
+        let path = Path::new(r"Q:\d\a.md");
+        let looked = std::cell::Cell::new(None);
+        let probe = |reachable: bool| {
+            let looked = &looked;
+            move |root: &Path| {
+                looked.set(Some(root.to_path_buf()));
+                reachable
+            }
+        };
+        assert!(is_gone_with(&not_there, path, probe(true)));
+        assert_eq!(looked.take().as_deref(), Some(Path::new(r"Q:\")));
+        // The whole drive (or share) is out of reach: maybe it comes back.
+        assert!(!is_gone_with(&not_there, path, probe(false)));
+        // No root to ask about: as before, the path is gone.
+        assert!(is_gone_with(&not_there, Path::new(r"d\a.md"), probe(false)));
+        // Any other error never costs a look at the root (a share that is down blocks).
+        for e in [io::Error::from_raw_os_error(53), io::Error::from_raw_os_error(5), io::Error::other("x")] {
+            assert!(!is_gone_with(&e, path, |_| panic!("looked at the root for {e:?}")));
+        }
+    }
+
+    /// A drive letter with no drive behind it right now: Windows answers
+    /// ERROR_PATH_NOT_FOUND (3) both for paths on it and for its root.
+    pub(crate) fn unused_drive() -> PathBuf {
+        (b'D'..=b'Z')
+            .rev()
+            .map(|l| PathBuf::from(format!(r"{}:\", l as char)))
+            .find(|root| fs::metadata(root).is_err_and(|e| e.raw_os_error() == Some(3)))
+            .expect("a drive letter not in use")
     }
 
     #[test]
     fn a_missing_file_is_missing() {
         let dir = std::env::temp_dir().join(format!("mymdedit-gone-{:016x}", random_u64()));
         let path = dir.join("a.md");
-        assert!(is_gone(&stamp(&path).unwrap_err()));
+        assert!(is_gone(&stamp(&path).unwrap_err(), &path));
         let recorded = FileStamp { modified: std::time::SystemTime::UNIX_EPOCH, len: 0 };
         assert_eq!(check_disk(&path, recorded), DiskChange::Missing);
+    }
+
+    /// A removed drive, or a mapped one that is disconnected, says "path not found" (3),
+    /// the same as a deleted folder; only its root not answering tells them apart.
+    #[test]
+    fn a_file_on_a_drive_that_is_not_there_is_unchanged() {
+        let path = unused_drive().join(r"d\a.md");
+        let e = stamp(&path).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(3));
+        assert!(!is_gone(&e, &path));
+        let recorded = FileStamp { modified: std::time::SystemTime::UNIX_EPOCH, len: 0 };
+        assert_eq!(check_disk(&path, recorded), DiskChange::Unchanged);
     }
 
     #[test]
