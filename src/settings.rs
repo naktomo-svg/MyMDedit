@@ -722,7 +722,11 @@ fn read_disk(path: &Path) -> std::io::Result<Option<Parsed>> {
             // Lossy decoding would parse fine and write U+FFFD back on the next save.
             Err(_) => Parsed::Unreadable("設定ファイルが UTF-8 ではありません".into()),
         })),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Not `ErrorKind::NotFound`: a %APPDATA% redirected to a share that is out of reach
+        // (or on a drive that is not there) reports that too, and "no file yet" would let
+        // `update` write over the real one. Runs on the UI thread; the extra look at the
+        // root happens only on this branch, and on a local drive it is quick.
+        Err(e) if document::is_gone(&e, path) => Ok(None),
         // Handled like any other unreadable file: set aside, defaults used.
         Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
             Ok(Some(Parsed::Unreadable("設定ファイルが大きすぎます".into())))
@@ -857,6 +861,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// No file yet is the silent first start; %APPDATA% on a drive that is not there right
+    /// now also says "path not found" (3), but must not pass for that: `update` would
+    /// then write over the real file once the drive is back.
+    #[test]
+    fn only_a_file_that_is_not_there_is_no_file_yet() {
+        let missing = test_dir("nofile").join("settings.json");
+        assert!(matches!(read_disk(&missing), Ok(None)));
+        let unreachable = crate::document::tests::unused_drive().join(r"AppData\MyMDedit\settings.json");
+        let Err(e) = read_disk(&unreachable) else { panic!("an error, not \"no file yet\"") };
+        assert_eq!(e.raw_os_error(), Some(3));
+        assert!(open(Some(unreachable)).take_load_warning().is_some());
     }
 
     /// The store for `path`, under a lock named after `path` rather than the real
