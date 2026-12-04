@@ -14,7 +14,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::{
     FILE_TYPE_DISK, GetFileType, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
@@ -333,14 +333,29 @@ pub enum DiskChange {
     Missing,
 }
 
+/// Whether `e` says the path itself does not exist, as opposed to the place it lives in
+/// being out of reach. `ErrorKind::NotFound` alone cannot tell: std maps ERROR_BAD_NETPATH
+/// (an unreachable server), ERROR_BAD_NET_NAME (a share that does not answer) and
+/// ERROR_INVALID_DRIVE (a drive letter not there right now) to it as well, and acting on
+/// those as "deleted" drops a recent folder or reports a document deleted because the
+/// network is down. So the OS code decides, and only "no such file / folder" counts;
+/// anything else is treated as a failure that may well pass.
+pub fn is_gone(e: &io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(code) => matches!(WIN32_ERROR(code as u32), ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND),
+        None => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 /// Compares the file with `recorded`. A file that cannot be inspected for any reason but
 /// being gone (a dropped network drive, a sharing violation) counts as unchanged: there
 /// is nothing the user could do about it, and asking again on every activation would nag.
+/// "Gone" is `is_gone`, not `ErrorKind::NotFound`, which an unreachable share also reports.
 pub fn check_disk(path: &Path, recorded: FileStamp) -> DiskChange {
     match stamp(path) {
         Ok(now) if now == recorded => DiskChange::Unchanged,
         Ok(now) => DiskChange::Modified(now),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => DiskChange::Missing,
+        Err(e) if is_gone(&e) => DiskChange::Missing,
         Err(e) => {
             log::error(&format!("check_disk({})", path.display()), &e);
             DiskChange::Unchanged
@@ -525,6 +540,35 @@ pub fn random_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// std maps ERROR_BAD_NETPATH (53) and ERROR_BAD_NET_NAME (67) to `NotFound` too, so a
+    /// share that cannot be reached right now must not be taken for a deleted path.
+    #[test]
+    fn only_a_real_absence_counts_as_gone() {
+        for code in [2, 3] {
+            assert!(is_gone(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // 15 ERROR_INVALID_DRIVE, 51 ERROR_REM_NOT_LIST, 53 ERROR_BAD_NETPATH, 54 ERROR_NETWORK_BUSY,
+        // 59 ERROR_UNEXP_NET_ERR, 64 ERROR_NETNAME_DELETED, 67 ERROR_BAD_NET_NAME,
+        // 1222 ERROR_NO_NETWORK, 1231 ERROR_NETWORK_UNREACHABLE, 1232 ERROR_HOST_UNREACHABLE,
+        // 5 ERROR_ACCESS_DENIED, 32 ERROR_SHARING_VIOLATION.
+        for code in [15, 51, 53, 54, 59, 64, 67, 1222, 1231, 1232, 5, 32] {
+            assert!(!is_gone(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // No OS code to go by: the kind is all there is.
+        assert!(is_gone(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(!is_gone(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!is_gone(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn a_missing_file_is_missing() {
+        let dir = std::env::temp_dir().join(format!("mymdedit-gone-{:016x}", random_u64()));
+        let path = dir.join("a.md");
+        assert!(is_gone(&stamp(&path).unwrap_err()));
+        let recorded = FileStamp { modified: std::time::SystemTime::UNIX_EPOCH, len: 0 };
+        assert_eq!(check_disk(&path, recorded), DiskChange::Missing);
+    }
 
     #[test]
     fn utf8_bom_round_trips() {

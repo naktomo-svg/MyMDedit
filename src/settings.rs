@@ -722,7 +722,9 @@ fn read_disk(path: &Path) -> std::io::Result<Option<Parsed>> {
             // Lossy decoding would parse fine and write U+FFFD back on the next save.
             Err(_) => Parsed::Unreadable("設定ファイルが UTF-8 ではありません".into()),
         })),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Not `ErrorKind::NotFound`: a %APPDATA% redirected to a share that is out of reach
+        // reports that too, and "no file yet" would let `update` write over the real one.
+        Err(e) if document::is_gone(&e) => Ok(None),
         // Handled like any other unreadable file: set aside, defaults used.
         Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
             Ok(Some(Parsed::Unreadable("設定ファイルが大きすぎます".into())))

@@ -205,7 +205,8 @@ impl App {
         };
         match result {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Not `ErrorKind::NotFound`: an unreachable UNC path (ERROR_BAD_NETPATH) is one too.
+            Err(e) if crate::document::is_gone(&e) => {
                 self.report_error(
                     "OpenFromFolder",
                     &format!("このフォルダは見つかりません: {folder}（最近使ったフォルダから削除しました）"),
