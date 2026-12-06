@@ -418,7 +418,9 @@ pub struct State {
     code_blocks: Vec<String>,
     copy_token: u64,
     lines: usize,
-    chars: usize,
+    /// The text's length in UTF-16 units (`\r` breaks included, a surrogate pair as 2):
+    /// what the footer's 文字 shows, as the spec says — not a count of characters.
+    utf16_units: usize,
     scroll_ratio: f64,
     layout: Layout,
     installed_fonts: Vec<String>,
@@ -842,7 +844,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             code_blocks: Vec::new(),
             copy_token: 0,
             lines: 1,
-            chars: 0,
+            utf16_units: 0,
             scroll_ratio: 0.0,
             layout: Layout::default(),
             installed_fonts,
@@ -1413,7 +1415,7 @@ impl App {
                 (!st.errors.is_empty()).then(|| st.errors.join("\n")),
                 [
                     format!("行: {}", group_thousands(st.lines)),
-                    format!("文字: {}", group_thousands(st.chars)),
+                    format!("文字: {}", group_thousands(st.utf16_units)),
                     format!("ズーム: {}%", st.zoom),
                 ],
             )
@@ -1638,7 +1640,7 @@ impl App {
         {
             let mut st = self.state.borrow_mut();
             st.lines = line_endings::count_lines(&text);
-            st.chars = text.len();
+            st.utf16_units = text.len();
             st.html = Rc::new(rendered.html);
             st.code_blocks = rendered.code_blocks;
             st.copy_token = copy_token;
