@@ -859,7 +859,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         wheel_accum: Cell::new(0),
         render_pending: Cell::new(false),
         scroll_timer_on: Cell::new(false),
-        find: FindState::default(),
+        find: FindState::leaked_for_app_lifetime(),
         recent: RecentState::default(),
         disk_check: DiskCheckState::default(),
         dropped: RefCell::new(None),

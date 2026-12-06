@@ -43,10 +43,11 @@ pub(super) struct FindState {
     is_replace: Cell<bool>,
 }
 
-impl Default for FindState {
-    fn default() -> Self {
-        // Leaked: the modeless dialog keeps pointers into it while it is open, and the
-        // app has one FindState for its lifetime.
+impl FindState {
+    /// The app's one `FindState`, made once for its lifetime. Its data is leaked — the
+    /// modeless dialog keeps pointers into it while it is open — so every call leaks
+    /// another ~2KB: deliberately not `Default`, which reads as free to call anywhere.
+    pub(super) fn leaked_for_app_lifetime() -> Self {
         let data = Box::new(FindData { fr: FINDREPLACEW::default(), find: [0; 512], replace: [0; 512] });
         FindState {
             data: NonNull::from(Box::leak(data)),
@@ -254,7 +255,7 @@ mod tests {
     /// `init` never run) compares against a real allocation, never a null one.
     #[test]
     fn the_data_is_there_before_init() {
-        let find = FindState::default();
+        let find = FindState::leaked_for_app_lifetime();
         assert!(!find.is_ours(LPARAM(0)), "a null lparam is not ours");
         let ours = unsafe { &raw const (*find.data.as_ptr()).fr };
         assert!(find.is_ours(LPARAM(ours as isize)));
