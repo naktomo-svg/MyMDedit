@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 use crate::log;
-use crate::settings::limits;
+use crate::settings::{self, limits};
 
 fn is_cancelled(e: &windows::core::Error) -> bool {
     e.code() == HRESULT::from_win32(ERROR_CANCELLED.0)
@@ -432,10 +432,17 @@ pub fn installed_fonts() -> Vec<String> {
 }
 
 /// The first family of a CSS-style list (`"Cascadia Mono, Consolas"`) that is installed,
-/// for controls that take a single face name.
+/// for controls that take a single face name. A name's quotes come off by
+/// `settings::unquoted_font_name` and the name inside is trimmed, as the settings check and
+/// the preview's CSS (`render::format_css_font_family`) read it: the editor asks for the
+/// same font the preview does.
 pub fn resolve_font<'a>(list: &'a str, installed: &[String], fallback: &'a str) -> String {
-    let candidates: Vec<&str> =
-        list.split(',').map(|s| s.trim().trim_matches(['"', '\''])).filter(|s| !s.is_empty()).collect();
+    let candidates: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .map(|s| settings::unquoted_font_name(s).map_or(s, str::trim))
+        .filter(|s| !s.is_empty())
+        .collect();
     candidates
         .iter()
         .find(|c| installed.iter().any(|f| f.eq_ignore_ascii_case(c)))
@@ -499,5 +506,20 @@ mod tests {
         let installed = vec!["Consolas".to_string(), "Segoe UI".to_string()];
         assert_eq!(resolve_font("Cascadia Mono, Consolas", &installed, "x"), "Consolas");
         assert_eq!(resolve_font("Nope", &installed, "Segoe UI"), "Segoe UI");
+    }
+
+    /// Quotes come off by `settings::unquoted_font_name`, the rule the settings check and
+    /// the preview's CSS read names by: one matching pair around the whole name, the name
+    /// inside trimmed. `' Meiryo '` is the font Meiryo to all three.
+    #[test]
+    fn a_quoted_name_is_read_as_the_settings_and_the_preview_read_it() {
+        let installed = vec!["Meiryo".to_string(), "Yu Gothic UI".to_string()];
+        assert_eq!(resolve_font("' Meiryo ', Consolas", &installed, "x"), "Meiryo");
+        assert_eq!(resolve_font("\"Yu Gothic UI\"", &installed, "x"), "Yu Gothic UI");
+        // Nothing installed is known (enumeration failed): the first name, unquoted.
+        assert_eq!(resolve_font("' Meiryo ', Consolas", &[], "x"), "Meiryo");
+        // Quotes that are not one matching pair are part of the name, as the check reads
+        // them (and refuses them), never half taken off.
+        assert_eq!(resolve_font("'Meiryo\", Consolas", &[], "x"), "'Meiryo\"");
     }
 }
