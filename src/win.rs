@@ -4,9 +4,9 @@ use windows::Win32::Foundation::{
     COLORREF, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_BOLD, FW_NORMAL,
-    GetMonitorInfoW, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    OUT_DEFAULT_PRECIS,
+    CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DeleteObject, DrawTextW,
+    FW_BOLD, FW_NORMAL, GetMonitorInfoW, HDC, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, OUT_DEFAULT_PRECIS, SelectObject,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -350,6 +350,51 @@ impl Drop for OwnedFont {
     }
 }
 
+/// A font selected into a DC by [`select_font`]; dropping it puts the DC's previous font
+/// back. Drop it before the DC is released (`EndPaint`, `ReleaseDC`).
+pub struct SelectedFont {
+    hdc: HDC,
+    old: HGDIOBJ,
+}
+
+impl Drop for SelectedFont {
+    fn drop(&mut self) {
+        // The previous font was selected a moment ago into this same DC: putting it back
+        // cannot fail in a way anything could be done about.
+        unsafe { SelectObject(self.hdc, self.old) };
+    }
+}
+
+/// Selects `font` into `hdc` until the guard drops. `None` leaves the DC's own font, so
+/// text drawn meanwhile still appears, in the wrong face rather than not at all:
+/// - for a null `font` (one that could not be created — `checked` logged that once),
+///   silently: a paint runs again and again, and would log the same thing every time;
+/// - for a selection that failed, logged as `what`.
+pub fn select_font(hdc: HDC, font: HFONT, what: &str) -> Option<SelectedFont> {
+    if font.is_invalid() {
+        return None;
+    }
+    let old = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+    if old.is_invalid() {
+        crate::log::error("SelectObject", format!("{what}: font not selected; the DC's own font is used"));
+        return None;
+    }
+    Some(SelectedFont { hdc, old })
+}
+
+/// `DrawTextW`, its failure (0) logged as `what`. The height drawn (or measured, with
+/// `DT_CALCRECT`); 0 on failure.
+pub fn draw_text(hdc: HDC, text: &mut [u16], rc: &mut RECT, format: DRAW_TEXT_FORMAT, what: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let height = unsafe { DrawTextW(hdc, text, rc, format) };
+    if height == 0 {
+        crate::log::error("DrawTextW", format!("{what}: not drawn"));
+    }
+    height
+}
+
 /// A created font, or the failure logged (a null HFONT makes the control fall back to
 /// the System font, which is all that can be done about it).
 fn checked(f: HFONT, what: &str) -> OwnedFont {
@@ -684,6 +729,40 @@ mod tests {
         assert!(read() > 0, "a live font");
         drop(font);
         assert_eq!(read(), 0, "deleted with its owner");
+    }
+
+    /// A font is selected for as long as its guard lives, and the DC's previous font is
+    /// put back after. A null font (one that could not be created) is not selected at all:
+    /// the DC keeps its own, and nothing is logged on every paint for it.
+    #[test]
+    fn a_selected_font_is_put_back_when_dropped() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetCurrentObject, HDC, HFONT, OBJ_FONT};
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        assert!(!hdc.is_invalid());
+        let before = unsafe { GetCurrentObject(hdc, OBJ_FONT) };
+        let font = super::font("Segoe UI", 12, false);
+        {
+            let selected = super::select_font(hdc, font.handle(), "test");
+            assert!(selected.is_some());
+            assert_eq!(unsafe { GetCurrentObject(hdc, OBJ_FONT) }.0, font.handle().0);
+        }
+        assert_eq!(unsafe { GetCurrentObject(hdc, OBJ_FONT) }, before);
+        assert!(super::select_font(hdc, HFONT::default(), "test").is_none());
+        assert_eq!(unsafe { GetCurrentObject(hdc, OBJ_FONT) }, before);
+        // No DC to select into: a failure, not a guard that would "restore" nothing.
+        assert!(super::select_font(HDC::default(), font.handle(), "test").is_none());
+        assert!(unsafe { DeleteDC(hdc) }.as_bool());
+    }
+
+    /// DrawTextW's 0 is its failure; it comes back as 0, recorded, never as a height.
+    #[test]
+    fn draw_text_reports_a_failure_as_zero() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::HDC;
+        let mut text: Vec<u16> = "abc".encode_utf16().collect();
+        let mut rc = RECT { left: 0, top: 0, right: 100, bottom: 100 };
+        let flags = windows::Win32::Graphics::Gdi::DT_CALCRECT;
+        assert_eq!(super::draw_text(HDC::default(), &mut text, &mut rc, flags, "test"), 0);
     }
 
     #[test]

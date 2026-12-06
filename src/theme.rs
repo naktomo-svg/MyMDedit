@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, E_FAIL, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateSolidBrush, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    FillRect, GetWindowDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ClientToScreen, CreateSolidBrush, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, FillRect,
+    GetWindowDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Registry::{
@@ -432,22 +432,16 @@ pub fn handle_menu_bar_message(
                 fill(item.um.hdc, &rc, bg);
                 // A font that could not be selected (a null menu font) leaves the DC's
                 // own: the text is still drawn, in the wrong face rather than not at all.
-                let old = SelectObject(item.um.hdc, HGDIOBJ(font.0));
-                if old.is_invalid() {
-                    crate::log::error("SelectObject", "menu font not selected; the item's text uses the DC's font");
-                }
+                // A null one is not logged again on every paint (`win::select_font`).
+                let selected = crate::win::select_font(item.um.hdc, font, "menu bar item");
                 SetBkMode(item.um.hdc, TRANSPARENT);
                 SetTextColor(item.um.hdc, fg);
                 let mut flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
                 if state & ODS_NOACCEL.0 != 0 {
                     flags |= DT_HIDEPREFIX;
                 }
-                if text_len > 0 && DrawTextW(item.um.hdc, &mut buf[..text_len], &mut rc, flags) == 0 {
-                    crate::log::error("DrawTextW", "a menu bar item's text was not drawn");
-                }
-                if !old.is_invalid() {
-                    SelectObject(item.um.hdc, old);
-                }
+                crate::win::draw_text(item.um.hdc, &mut buf[..text_len], &mut rc, flags, "menu bar item");
+                drop(selected);
                 Some(LRESULT(0))
             }
             // The non-client painter draws a 1px light line under the menu bar that no

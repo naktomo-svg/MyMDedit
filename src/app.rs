@@ -13,8 +13,8 @@ use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DrawTextW, EndPaint, GetDC,
-    HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, GetDC,
+    HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1384,12 +1384,18 @@ impl App {
         let s = |v: i32| scale(v, ui.dpi);
         let mut rc = self.error_text_rect(width);
         let mut buf: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let hdc = GetDC(Some(ui.hwnd));
-            let old = SelectObject(hdc, HGDIOBJ(ui.fonts.ui.0));
-            DrawTextW(hdc, &mut buf, &mut rc, DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT);
-            SelectObject(hdc, old);
-            ReleaseDC(Some(ui.hwnd), hdc);
+        let hdc = unsafe { GetDC(Some(ui.hwnd)) };
+        if hdc.is_invalid() {
+            // Unmeasured, the banner gets its minimum height: some of the text may be cut.
+            log::error("GetDC", "no DC to measure the error banner");
+        } else {
+            let font = win::select_font(hdc, ui.fonts.ui, "error banner measure");
+            let flags = DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT;
+            if win::draw_text(hdc, &mut buf, &mut rc, flags, "error banner measure") == 0 {
+                rc.bottom = rc.top;
+            }
+            drop(font);
+            unsafe { ReleaseDC(Some(ui.hwnd), hdc) };
         }
         (win::height(&rc) + s(24)).max(s(48))
     }
@@ -1412,73 +1418,76 @@ impl App {
                 ],
             )
         };
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(ui.hwnd, &mut ps);
-            SetBkMode(hdc, TRANSPARENT);
+        // Fonts are selected through `win::select_font` (one that cannot be leaves the text
+        // in the DC's own font), and every guard is dropped before `EndPaint`.
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(ui.hwnd, &mut ps) };
+        unsafe { SetBkMode(hdc, TRANSPARENT) };
 
-            // Toolbar + its bottom border + the separator before the buttons.
-            fill(hdc, &layout.toolbar, palette.window_bg);
-            let border = RECT { top: layout.toolbar.bottom - 1, ..layout.toolbar };
-            fill(hdc, &border, palette.divider);
-            let sep_h = s(20);
-            let sep_top = (layout.toolbar.bottom - sep_h) / 2;
-            fill(hdc, &RECT { left: s(8), top: sep_top, right: s(8) + s(1), bottom: sep_top + sep_h }, palette.divider);
+        // Toolbar + its bottom border + the separator before the buttons.
+        fill(hdc, &layout.toolbar, palette.window_bg);
+        let border = RECT { top: layout.toolbar.bottom - 1, ..layout.toolbar };
+        fill(hdc, &border, palette.divider);
+        let sep_h = s(20);
+        let sep_top = (layout.toolbar.bottom - sep_h) / 2;
+        fill(hdc, &RECT { left: s(8), top: sep_top, right: s(8) + s(1), bottom: sep_top + sep_h }, palette.divider);
 
-            if let Some(text) = error {
-                fill(hdc, &layout.error, palette.error_bg);
-                let old = SelectObject(hdc, HGDIOBJ(ui.fonts.icon.0));
-                SetTextColor(hdc, palette.error_icon);
+        if let Some(text) = error {
+            fill(hdc, &layout.error, palette.error_bg);
+            {
+                let _font = win::select_font(hdc, ui.fonts.icon, "error banner icon");
+                unsafe { SetTextColor(hdc, palette.error_icon) };
                 let mut icon = "\u{EA39}".encode_utf16().collect::<Vec<_>>();
                 let mut icon_rc =
                     RECT { left: s(12), top: layout.error.top, right: s(40), bottom: layout.error.bottom };
-                DrawTextW(hdc, &mut icon, &mut icon_rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-                SelectObject(hdc, HGDIOBJ(ui.fonts.ui.0));
-                SetTextColor(hdc, palette.text);
-                let mut rc = self.error_text_rect(layout.error.right);
-                let mut buf: Vec<u16> = text.encode_utf16().collect();
-                let mut measure = rc;
-                DrawTextW(
-                    hdc,
-                    &mut buf,
-                    &mut measure,
-                    DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
-                );
-                let text_h = win::height(&measure);
-                rc.top = layout.error.top + (win::height(&layout.error) - text_h) / 2;
-                rc.bottom = rc.top + text_h;
-                DrawTextW(hdc, &mut buf, &mut rc, DT_WORDBREAK | DT_NOPREFIX);
-                SelectObject(hdc, old);
+                let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+                win::draw_text(hdc, &mut icon, &mut icon_rc, flags, "error banner icon");
             }
+            let _font = win::select_font(hdc, ui.fonts.ui, "error banner");
+            unsafe { SetTextColor(hdc, palette.text) };
+            let mut rc = self.error_text_rect(layout.error.right);
+            let mut buf: Vec<u16> = text.encode_utf16().collect();
+            let mut measure = rc;
+            let flags = DT_WORDBREAK | DT_NOPREFIX;
+            // Unmeasured (0), the text gets the whole banner rather than none of it.
+            let text_h = match win::draw_text(hdc, &mut buf, &mut measure, flags | DT_CALCRECT, "error banner") {
+                0 => win::height(&layout.error),
+                _ => win::height(&measure),
+            };
+            rc.top = layout.error.top + (win::height(&layout.error) - text_h) / 2;
+            rc.bottom = rc.top + text_h;
+            win::draw_text(hdc, &mut buf, &mut rc, flags, "error banner");
+        }
 
-            fill(hdc, &layout.divider, palette.divider);
-            // Under the WebView until it exists (and if it never does).
-            fill(hdc, &layout.preview, palette.editor_bg);
+        fill(hdc, &layout.divider, palette.divider);
+        // Under the WebView until it exists (and if it never does).
+        fill(hdc, &layout.preview, palette.editor_bg);
 
-            fill(hdc, &layout.footer, palette.footer_bg);
-            fill(hdc, &RECT { bottom: layout.footer.top + 1, ..layout.footer }, palette.divider);
-            let old = SelectObject(hdc, HGDIOBJ(ui.fonts.ui.0));
-            SetTextColor(hdc, palette.text);
+        fill(hdc, &layout.footer, palette.footer_bg);
+        fill(hdc, &RECT { bottom: layout.footer.top + 1, ..layout.footer }, palette.divider);
+        {
+            let _font = win::select_font(hdc, ui.fonts.ui, "footer");
+            unsafe { SetTextColor(hdc, palette.text) };
             let mut x = s(12);
             for t in footer_texts {
                 let mut buf: Vec<u16> = t.encode_utf16().collect();
                 let mut measure = RECT::default();
-                DrawTextW(
-                    hdc,
-                    &mut buf,
-                    &mut measure,
-                    DT_SINGLELINE | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
-                );
+                // Unmeasured (0), the item still gets a place of its own.
+                if win::draw_text(hdc, &mut buf, &mut measure, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT, "footer") == 0
+                {
+                    measure = RECT { right: s(120), ..RECT::default() };
+                }
                 let mut rc = RECT {
                     left: x,
                     top: layout.footer.top + 1,
                     right: x + win::width(&measure),
                     bottom: layout.footer.bottom,
                 };
-                DrawTextW(hdc, &mut buf, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+                win::draw_text(hdc, &mut buf, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX, "footer");
                 x = rc.right + s(16);
             }
-            SelectObject(hdc, old);
+        }
+        unsafe {
             let _ = EndPaint(ui.hwnd, &ps);
         }
     }
@@ -1511,25 +1520,28 @@ impl App {
         unsafe {
             SetBkMode(dis.hDC, TRANSPARENT);
             SetTextColor(dis.hDC, palette.text);
-            let font = match font {
-                ButtonFont::Icon => ui.fonts.icon,
-                ButtonFont::Bold => ui.fonts.bold,
-                ButtonFont::Normal => ui.fonts.ui,
-            };
-            let old = SelectObject(dis.hDC, HGDIOBJ(font.0));
+        }
+        let font = match font {
+            ButtonFont::Icon => ui.fonts.icon,
+            ButtonFont::Bold => ui.fonts.bold,
+            ButtonFont::Normal => ui.fonts.ui,
+        };
+        {
+            let _font = win::select_font(dis.hDC, font, "toolbar button");
             let mut rc = dis.rcItem;
             if dropdown {
                 rc.right -= s(12);
             }
             let mut buf: Vec<u16> = label.encode_utf16().collect();
-            DrawTextW(dis.hDC, &mut buf, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-            if dropdown {
-                SelectObject(dis.hDC, HGDIOBJ(ui.fonts.icon_small.0));
-                let mut chevron: Vec<u16> = "\u{E70D}".encode_utf16().collect();
-                let mut crc = RECT { left: dis.rcItem.right - s(16), right: dis.rcItem.right - s(2), ..dis.rcItem };
-                DrawTextW(dis.hDC, &mut chevron, &mut crc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-            }
-            SelectObject(dis.hDC, old);
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX;
+            win::draw_text(dis.hDC, &mut buf, &mut rc, flags, "toolbar button");
+        }
+        if dropdown {
+            let _font = win::select_font(dis.hDC, ui.fonts.icon_small, "toolbar chevron");
+            let mut chevron: Vec<u16> = "\u{E70D}".encode_utf16().collect();
+            let mut crc = RECT { left: dis.rcItem.right - s(16), right: dis.rcItem.right - s(2), ..dis.rcItem };
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+            win::draw_text(dis.hDC, &mut chevron, &mut crc, flags, "toolbar chevron");
         }
     }
 
