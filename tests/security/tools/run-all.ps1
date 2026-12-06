@@ -45,16 +45,23 @@ $launchWatch = 'SystemSettings', 'olk', 'OUTLOOK', 'HxOutlook', 'WINWORD', 'Sear
 
 Add-Type -Namespace SecTest -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 '@
 
 # winapp refuses to click a window that is not in the foreground, and UIA focus does not
-# make it so. A synthetic Alt press lifts the foreground lock for SetForegroundWindow.
+# make it so. A synthetic Alt press lifts the foreground lock for SetForegroundWindow, but
+# only when another window is in front: pressed while MyMDedit already is (as it is right
+# after launch, with the editor focused), the lone Alt opens its menu bar's keyboard mode,
+# and the next mouse click only closes that mode — winapp still reports the click, but the
+# page never sees it (f1-download-data then logged no PreviewDownloadBlocked).
 function Set-AppForeground {
     $h = (Get-Process MyMDedit -ErrorAction SilentlyContinue | Select-Object -First 1).MainWindowHandle
     if (-not $h) { return }
-    [SecTest.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-    [SecTest.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    if ([SecTest.Win]::GetForegroundWindow() -ne $h) {
+        [SecTest.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+        [SecTest.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    }
     [void][SecTest.Win]::SetForegroundWindow($h)
     Start-Sleep -Milliseconds 300
 }
