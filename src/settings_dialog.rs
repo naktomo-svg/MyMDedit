@@ -23,8 +23,8 @@ use crate::log;
 use crate::settings::{AppSettings, Theme, limits};
 use crate::theme::{Palette, fill, set_control_theme};
 use crate::win::{
-    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, WindowData, dialog_window_size, message_font, scale,
-    send, wide, window_text,
+    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, dialog_window_size, message_font,
+    scale, send, wide, window_text,
 };
 
 /// The crate defines this only under `Win32_System_SystemServices`, a feature enabled for
@@ -92,18 +92,11 @@ impl Drop for DlgState {
 
 /// The dialog's regular and bold fonts at one DPI. Deleted on every exit path, including
 /// the early `?` returns, and when a DPI change replaces them.
-struct Fonts(HFONT, HFONT);
+struct Fonts(OwnedFont, OwnedFont);
 
 impl Fonts {
     fn at(dpi: u32) -> Self {
         Fonts(message_font(dpi, false), message_font(dpi, true))
-    }
-}
-
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        crate::win::delete_font(self.0);
-        crate::win::delete_font(self.1);
     }
 }
 
@@ -139,13 +132,13 @@ struct DlgState {
 /// does, as the controls of a hand-built window are not scaled by the system. Called with
 /// no borrow of the state held.
 fn place(controls: &[Placed], dpi: u32, fonts: &Fonts) {
-    let font = |p: &Placed| if p.bold { fonts.1 } else { fonts.0 };
+    let font = |p: &Placed| if p.bold { &fonts.1 } else { &fonts.0 };
     for p in controls.iter().filter(|p| p.buddy.is_none()) {
         crate::win::place_control(p.hwnd, p.rect, dpi, font(p), "SettingsDialog place");
     }
     for p in controls {
         if let Some(buddy) = p.buddy {
-            send(p.hwnd, WM_SETFONT, font(p).0 as usize, 1);
+            send(p.hwnd, WM_SETFONT, font(p).handle().0 as usize, 1);
             // Attaching again puts the up-down beside the moved edit and narrows the edit
             // to make room; UDS_SETBUDDYINT also rewrites the edit's text as an integer on
             // attach, so the text (perhaps a fractional size, perhaps mid-edit) is put back.
@@ -281,7 +274,7 @@ pub fn show(
     let dpi = crate::win::dpi_of(owner);
     let s = |v: i32| scale(v, dpi);
     let dlg_fonts = Fonts::at(dpi);
-    let (ui_font, bold_font) = (dlg_fonts.0, dlg_fonts.1);
+    let (ui_font, bold_font) = (dlg_fonts.0.handle(), dlg_fonts.1.handle());
 
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None)?;

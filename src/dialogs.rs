@@ -111,6 +111,34 @@ pub enum DiscardChoice {
     Cancel,
 }
 
+/// What every task dialog of the app shares: its owner and title, placed over the owner,
+/// and closed by Esc and the close box (which answer as キャンセル or the common button).
+/// Each dialog fills in the rest with `..task_dialog_config(owner, title)`.
+fn task_dialog_config(owner: HWND, title: PCWSTR) -> TASKDIALOGCONFIG {
+    TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+        pszWindowTitle: title,
+        ..Default::default()
+    }
+}
+
+/// Shows `config` with `buttons` (the first being the default) and returns the id of the
+/// one pressed. The buttons are borrowed for the whole call, which is all the time
+/// TaskDialogIndirect reads them.
+fn choose(config: TASKDIALOGCONFIG, buttons: &[TASKDIALOG_BUTTON]) -> windows::core::Result<i32> {
+    let config = TASKDIALOGCONFIG {
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: buttons.first().map_or(0, |b| b.nButtonID),
+        ..config
+    };
+    let mut pressed = 0;
+    unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None)? };
+    Ok(pressed)
+}
+
 const BTN_SAVE: i32 = 100;
 const BTN_DISCARD: i32 = 101;
 
@@ -121,21 +149,12 @@ pub fn confirm_discard(owner: HWND) -> windows::core::Result<DiscardChoice> {
         TASKDIALOG_BUTTON { nButtonID: BTN_DISCARD, pszButtonText: w!("保存しない") },
     ];
     let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("MyMDedit"),
         pszMainInstruction: w!("変更を保存しますか?"),
         pszContent: w!("編集内容が保存されていません。"),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: BTN_SAVE,
-        ..Default::default()
+        ..task_dialog_config(owner, w!("MyMDedit"))
     };
-    let mut pressed = 0;
-    unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None)? };
-    Ok(match pressed {
+    Ok(match choose(config, &buttons)? {
         BTN_SAVE => DiscardChoice::Save,
         BTN_DISCARD => DiscardChoice::Discard,
         _ => DiscardChoice::Cancel,
@@ -155,21 +174,12 @@ fn ask(owner: HWND, instruction: &str, content: &str, yes: &str, no: Option<&str
         buttons.push(TASKDIALOG_BUTTON { nButtonID: BTN_NO, pszButtonText: PCWSTR(no.as_ptr()) });
     }
     let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
         dwCommonButtons: if no.is_some() { Default::default() } else { TDCBF_CANCEL_BUTTON },
-        pszWindowTitle: w!("MyMDedit"),
         pszMainInstruction: PCWSTR(instruction.as_ptr()),
         pszContent: PCWSTR(content.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: BTN_YES,
-        ..Default::default()
+        ..task_dialog_config(owner, w!("MyMDedit"))
     };
-    let mut pressed = 0;
-    unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None)? };
-    Ok(pressed == BTN_YES)
+    Ok(choose(config, &buttons)? == BTN_YES)
 }
 
 /// The open file was changed by another program: 「読み込み直す / このまま」.
@@ -255,13 +265,11 @@ pub fn about_text(version: &str, copyright: &str, webview2: Option<&str>) -> Str
 pub fn show_about(owner: HWND, content: &str) -> windows::core::Result<Option<windows::core::Error>> {
     let link_error: Cell<Option<windows::core::Error>> = Cell::new(None);
     let content = HSTRING::from(content);
+    let frame = task_dialog_config(owner, w!("バージョン情報"));
     let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
         hInstance: unsafe { GetModuleHandleW(None)? }.into(),
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ENABLE_HYPERLINKS,
+        dwFlags: frame.dwFlags | TDF_ENABLE_HYPERLINKS,
         dwCommonButtons: TDCBF_OK_BUTTON,
-        pszWindowTitle: w!("バージョン情報"),
         // MAKEINTRESOURCE(1): the app icon (res/app.rc), not an address.
         Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: PCWSTR(std::ptr::without_provenance(1)) },
         pszMainInstruction: w!("MyMDedit"),
@@ -271,7 +279,7 @@ pub fn show_about(owner: HWND, content: &str) -> windows::core::Result<Option<wi
         pfCallback: Some(about_callback),
         // Outlives the dialog: TaskDialogIndirect returns only once it is closed.
         lpCallbackData: &raw const link_error as isize,
-        ..Default::default()
+        ..frame
     };
     unsafe { TaskDialogIndirect(&config, None, None, None)? };
     Ok(link_error.into_inner())
@@ -303,14 +311,10 @@ unsafe extern "system" fn about_callback(
 pub fn show_shortcuts(owner: HWND, content: &str) -> windows::core::Result<()> {
     let content = HSTRING::from(content);
     let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
         dwCommonButtons: TDCBF_OK_BUTTON,
-        pszWindowTitle: w!("ショートカット一覧"),
         pszMainInstruction: w!("キーボードショートカット"),
         pszContent: PCWSTR(content.as_ptr()),
-        ..Default::default()
+        ..task_dialog_config(owner, w!("ショートカット一覧"))
     };
     unsafe { TaskDialogIndirect(&config, None, None, None) }
 }
@@ -443,6 +447,18 @@ pub fn resolve_font<'a>(list: &'a str, installed: &[String], fallback: &'a str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_task_dialog_shares_one_frame() {
+        let owner = HWND(0x1234 as *mut _);
+        let c = task_dialog_config(owner, w!("MyMDedit"));
+        // Copied out with `{ }`: the struct is packed, so its fields cannot be borrowed.
+        assert_eq!({ c.cbSize }, size_of::<TASKDIALOGCONFIG>() as u32);
+        assert_eq!({ c.hwndParent }, owner);
+        assert_eq!({ c.dwFlags }, TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW, "Esc closes it");
+        assert_eq!({ c.pszWindowTitle }, w!("MyMDedit"));
+        assert!({ c.pButtons }.is_null() && { c.cButtons } == 0, "buttons only through choose");
+    }
 
     #[test]
     fn about_lists_version_runtime_and_a_link_to_the_project() {

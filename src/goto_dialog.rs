@@ -4,8 +4,8 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
-    SetBkColor, SetTextColor,
+    BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT, SetBkColor,
+    SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
@@ -16,8 +16,8 @@ use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 use crate::log;
 use crate::theme::{Palette, fill, set_control_theme};
 use crate::win::{
-    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, WindowData, dialog_window_size, message_font, scale,
-    send, window_text,
+    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, dialog_window_size, message_font,
+    scale, send, window_text,
 };
 
 const IDC_LINE: i32 = 10;
@@ -54,8 +54,9 @@ struct DlgState {
     /// Every control and its rectangle in DIPs, for placing it again when the DPI
     /// changes.
     layout: RefCell<Vec<(HWND, DipRect)>>,
-    /// The font the controls use now; `None` until the dialog is built.
-    font: RefCell<Option<Font>>,
+    /// The font the controls use now; `None` until the dialog is built. Deleted after
+    /// the window, and when a DPI change replaces it.
+    font: RefCell<Option<OwnedFont>>,
 }
 
 impl Drop for DlgState {
@@ -64,16 +65,6 @@ impl Drop for DlgState {
             let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
             let _ = DeleteObject(HGDIOBJ(self.field_brush.0));
         }
-    }
-}
-
-/// Deletes the dialog's font on every exit path, including the early `?` returns, and when
-/// a DPI change replaces it.
-struct Font(HFONT);
-
-impl Drop for Font {
-    fn drop(&mut self) {
-        crate::win::delete_font(self.0);
     }
 }
 
@@ -101,8 +92,9 @@ pub fn show(
 
     let dpi = crate::win::dpi_of(owner);
     let s = |v: i32| scale(v, dpi);
-    let dlg_font = Font(message_font(dpi, false));
-    let ui_font = dlg_font.0;
+    // Deleted on every exit path, including the early `?` returns.
+    let dlg_font = message_font(dpi, false);
+    let ui_font = dlg_font.handle();
 
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -285,12 +277,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let Some(suggested) = (unsafe { crate::win::lparam_ref::<RECT>(lparam) }).copied() else {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             };
-            let new_font = Font(message_font(dpi, false));
+            let new_font = message_font(dpi, false);
             // Copied out: placing sends messages that come back to this procedure.
             let controls = state.layout.borrow().clone();
             crate::win::move_dialog_for_dpi(hwnd, &suggested, CLIENT, dpi, "GotoDialog DPI SetWindowPos");
             for (h, rect) in controls {
-                crate::win::place_control(h, rect, dpi, new_font.0, "GotoDialog place");
+                crate::win::place_control(h, rect, dpi, &new_font, "GotoDialog place");
             }
             // The old font is deleted only now that no control uses it.
             let old = state.font.replace(Some(new_font));

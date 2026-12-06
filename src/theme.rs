@@ -9,11 +9,11 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{COLORREF, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_FAIL, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect,
-    GetWindowDC, HDC, HFONT, HGDIOBJ, MapWindowPoints, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ClientToScreen, CreateSolidBrush, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+    FillRect, GetWindowDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Registry::{
@@ -354,6 +354,24 @@ fn menu_bar_rect_in_window(hwnd: HWND) -> windows::core::Result<RECT> {
     }
 }
 
+/// The 1px line just above the client area, in window coordinates. An `Err` when any of
+/// the three rectangles cannot be read: a line placed from a zeroed one would be painted
+/// somewhere else in the frame.
+fn menu_bar_bottom_line(hwnd: HWND) -> windows::core::Result<RECT> {
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client)?;
+        let mut origin = POINT { x: client.left, y: client.top };
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return Err(windows::core::Error::new(E_FAIL, "ClientToScreen failed"));
+        }
+        let mut win = RECT::default();
+        GetWindowRect(hwnd, &mut win)?;
+        let top = origin.y - win.top;
+        Ok(RECT { left: origin.x - win.left, top: top - 1, right: origin.x - win.left + client.right, bottom: top })
+    }
+}
+
 /// Paints the menu bar in `palette` when it is dark. Returns `Some` when the message
 /// was fully handled.
 pub fn handle_menu_bar_message(
@@ -394,10 +412,12 @@ pub fn handle_menu_bar_message(
                     cch: (buf.len() - 1) as u32,
                     ..Default::default()
                 };
-                crate::log::if_err(
-                    "GetMenuItemInfoW",
-                    GetMenuItemInfoW(item.um.hmenu, item.umi.position as u32, true, &mut mii),
-                );
+                // Without its text the item would be painted as an empty box: like the
+                // bar above, it is left to the default painting instead.
+                if let Err(e) = GetMenuItemInfoW(item.um.hmenu, item.umi.position as u32, true, &mut mii) {
+                    crate::log::error("GetMenuItemInfoW", &e);
+                    return None;
+                }
                 let text_len = buf.iter().position(|&c| c == 0).unwrap_or(0);
 
                 let state = item.dis.itemState.0;
@@ -410,40 +430,46 @@ pub fn handle_menu_bar_message(
                 };
                 let mut rc = item.dis.rcItem;
                 fill(item.um.hdc, &rc, bg);
+                // A font that could not be selected (a null menu font) leaves the DC's
+                // own: the text is still drawn, in the wrong face rather than not at all.
                 let old = SelectObject(item.um.hdc, HGDIOBJ(font.0));
+                if old.is_invalid() {
+                    crate::log::error("SelectObject", "menu font not selected; the item's text uses the DC's font");
+                }
                 SetBkMode(item.um.hdc, TRANSPARENT);
                 SetTextColor(item.um.hdc, fg);
                 let mut flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
                 if state & ODS_NOACCEL.0 != 0 {
                     flags |= DT_HIDEPREFIX;
                 }
-                DrawTextW(item.um.hdc, &mut buf[..text_len], &mut rc, flags);
-                SelectObject(item.um.hdc, old);
+                if text_len > 0 && DrawTextW(item.um.hdc, &mut buf[..text_len], &mut rc, flags) == 0 {
+                    crate::log::error("DrawTextW", "a menu bar item's text was not drawn");
+                }
+                if !old.is_invalid() {
+                    SelectObject(item.um.hdc, old);
+                }
                 Some(LRESULT(0))
             }
             // The non-client painter draws a 1px light line under the menu bar that no
             // UAH message covers; paint over it after the default painting.
             WM_NCPAINT | WM_NCACTIVATE => {
                 let result = DefWindowProcW(hwnd, msg, wparam, lparam);
-                let mut client = RECT::default();
-                crate::log::if_err("GetClientRect", GetClientRect(hwnd, &mut client));
-                let mut pts = [windows::Win32::Foundation::POINT { x: client.left, y: client.top }];
-                MapWindowPoints(Some(hwnd), None, &mut pts);
-                let mut win = RECT::default();
-                crate::log::if_err("GetWindowRect", GetWindowRect(hwnd, &mut win));
-                let top = pts[0].y - win.top;
-                let line = RECT {
-                    left: pts[0].x - win.left,
-                    top: top - 1,
-                    right: pts[0].x - win.left + client.right,
-                    bottom: top,
+                // Unplaced, the line is left as the default painting drew it.
+                let line = match menu_bar_bottom_line(hwnd) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        crate::log::error("menu_bar_bottom_line", &e);
+                        return Some(result);
+                    }
                 };
                 let hdc = GetWindowDC(Some(hwnd));
                 if hdc.is_invalid() {
                     crate::log::error("GetWindowDC", "no DC for the menu bar's bottom line");
                 } else {
                     fill(hdc, &line, palette.window_bg);
-                    ReleaseDC(Some(hwnd), hdc);
+                    if ReleaseDC(Some(hwnd), hdc) == 0 {
+                        crate::log::error("ReleaseDC", "the menu bar's window DC was not released");
+                    }
                 }
                 Some(result)
             }
@@ -465,6 +491,32 @@ mod tests {
         assert_eq!(app_mode_api(26100), AppModeApi::PreferredAppMode);
         assert_eq!(app_mode_api(26300), AppModeApi::PreferredAppMode);
         assert_eq!(app_mode_api(u32::MAX), AppModeApi::PreferredAppMode); // no upper bound
+    }
+
+    #[test]
+    fn a_menu_item_without_its_text_is_left_to_the_default_painting() {
+        // No such menu: GetMenuItemInfoW fails, and the item must not be reported as
+        // painted with only its background (an empty item on the bar).
+        let item = UahDrawMenuItem {
+            dis: DRAWITEMSTRUCT::default(),
+            um: UahMenu { hmenu: HMENU(0x7FFF_0000 as *mut _), hdc: HDC::default(), flags: 0 },
+            umi: UahMenuItem { position: 0, metrics: [0; 8], popup_metrics: [0; 5] },
+        };
+        let r = handle_menu_bar_message(
+            HWND::default(),
+            WM_UAHDRAWMENUITEM,
+            WPARAM(0),
+            LPARAM(&raw const item as isize),
+            &Palette::new(true),
+            HFONT::default(),
+        );
+        assert_eq!(r, None);
+    }
+
+    #[test]
+    fn the_menu_bar_line_is_not_placed_for_a_window_that_is_gone() {
+        let gone = HWND(0x7FFF_0000 as *mut _);
+        assert!(menu_bar_bottom_line(gone).is_err());
     }
 
     #[test]

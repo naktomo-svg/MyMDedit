@@ -1,6 +1,8 @@
 //! Small Win32 helpers shared by the windows of this app.
 
-use windows::Win32::Foundation::{COLORREF, GlobalFree, HANDLE, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_BOLD, FW_NORMAL,
     GetMonitorInfoW, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -54,9 +56,28 @@ impl<T> WindowData<T> {
     pub fn attach(hwnd: HWND, data: Box<T>) -> Self {
         // Non-null, aligned and live until Drop turns it back into the Box.
         let data = Box::into_non_null(data);
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data.as_ptr() as isize) };
+        // A failure (in practice, a window that is gone) leaves the window procedure
+        // without its state, so it falls through to DefWindowProc: logged, as nothing
+        // else would show why the dialog does nothing.
+        crate::log::if_err("WindowData::attach", set_user_data(hwnd, data.as_ptr() as isize));
         Self { hwnd, data }
     }
+}
+
+/// Sets the window's `GWLP_USERDATA`. SetWindowLongPtrW answers the previous value, so
+/// its 0 is also what a window that held 0 answers; only the last error, cleared first,
+/// tells a failure.
+fn set_user_data(hwnd: HWND, value: isize) -> windows::core::Result<()> {
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        if SetWindowLongPtrW(hwnd, GWLP_USERDATA, value) == 0 {
+            let e = windows::core::Error::from_thread();
+            if e.code().is_err() {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<T> std::ops::Deref for WindowData<T> {
@@ -72,7 +93,7 @@ impl<T> Drop for WindowData<T> {
         let ours = self.data.as_ptr() as isize;
         unsafe {
             if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == ours {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                crate::log::if_err("WindowData drop", set_user_data(self.hwnd, 0));
             }
             // Freed only now, with no window pointing at it.
             drop(Box::from_raw(self.data.as_ptr()));
@@ -229,7 +250,7 @@ pub fn dialog_window_size(client: (i32, i32), dpi: u32) -> (i32, i32) {
 /// The first half of a hand-built dialog's `WM_DPICHANGED` (the system scales neither its
 /// controls nor its fonts): keeps the top-left of the system's `suggested` rectangle and
 /// sizes the frame so that `client` DIPs fit at the new `dpi`. The caller then places its
-/// controls with [`place_control`] and only after that deletes its old fonts.
+/// controls with [`place_control`] and only after that drops its old fonts.
 pub fn move_dialog_for_dpi(hwnd: HWND, suggested: &RECT, client: (i32, i32), dpi: u32, what: &str) {
     let (w, h) = dialog_window_size(client, dpi);
     unsafe {
@@ -245,13 +266,13 @@ pub type DipRect = (i32, i32, i32, i32);
 
 /// Moves and resizes a dialog's control to `rect` at `dpi` and gives it `font`. The
 /// control keeps its text and selection.
-pub fn place_control(hwnd: HWND, rect: DipRect, dpi: u32, font: HFONT, what: &str) {
+pub fn place_control(hwnd: HWND, rect: DipRect, dpi: u32, font: &OwnedFont, what: &str) {
     let s = |v: i32| scale(v, dpi);
     let (x, y, cx, cy) = rect;
     unsafe {
         crate::log::if_err(what, SetWindowPos(hwnd, None, s(x), s(y), s(cx), s(cy), SWP_NOZORDER | SWP_NOACTIVATE));
     }
-    send(hwnd, WM_SETFONT, font.0 as usize, 1);
+    send(hwnd, WM_SETFONT, font.handle().0 as usize, 1);
 }
 
 /// `(x, y)` moved as little as possible to put the `w`×`h` box inside `area`; a box
@@ -304,19 +325,44 @@ fn nonclient_fonts(dpi: u32) -> (LOGFONTW, LOGFONTW) {
     }
 }
 
+/// A font this app created, deleted when dropped. Windows and DCs only borrow its
+/// `handle`: whoever holds the `OwnedFont` keeps it until nothing uses the handle, so a
+/// replacement is given to the controls first and the old value dropped after
+/// ([`place_control`] takes `&OwnedFont` for that reason). Not `Clone` or `Copy`, so a
+/// font is deleted exactly once.
+pub struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    /// The handle to hand to `WM_SETFONT` or `SelectObject`, valid while `self` lives.
+    /// Null for a font that could not be created (the System font is then used).
+    pub fn handle(&self) -> HFONT {
+        self.0
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        // Fails for a font still selected into a DC (a leak) or a handle that is no
+        // longer a font: either is worth a trace, and the log cannot tell which.
+        if !self.0.is_invalid() && !unsafe { DeleteObject(HGDIOBJ(self.0.0)) }.as_bool() {
+            crate::log::error("DeleteObject", "font still selected into a DC (leaked) or already deleted");
+        }
+    }
+}
+
 /// A created font, or the failure logged (a null HFONT makes the control fall back to
 /// the System font, which is all that can be done about it).
-fn checked(f: HFONT, what: &str) -> HFONT {
+fn checked(f: HFONT, what: &str) -> OwnedFont {
     // CreateFont(Indirect) does not set the thread's last error, so there is no reason
     // to give beyond which font it was.
     if f.is_invalid() {
         crate::log::error("CreateFont", format!("{what}: could not be created"));
     }
-    f
+    OwnedFont(f)
 }
 
 /// The system message font (what dialogs use) at `dpi`, optionally bold.
-pub fn message_font(dpi: u32, bold: bool) -> HFONT {
+pub fn message_font(dpi: u32, bold: bool) -> OwnedFont {
     let mut lf = nonclient_fonts(dpi).0;
     if bold {
         lf.lfWeight = FW_BOLD.0 as i32;
@@ -324,13 +370,13 @@ pub fn message_font(dpi: u32, bold: bool) -> HFONT {
     checked(unsafe { CreateFontIndirectW(&lf) }, "message font")
 }
 
-pub fn menu_font(dpi: u32) -> HFONT {
+pub fn menu_font(dpi: u32) -> OwnedFont {
     let lf = nonclient_fonts(dpi).1;
     checked(unsafe { CreateFontIndirectW(&lf) }, "menu font")
 }
 
 /// A font of `face` whose em height is `px` device pixels.
-pub fn font(face: &str, px: i32, bold: bool) -> HFONT {
+pub fn font(face: &str, px: i32, bold: bool) -> OwnedFont {
     let what = format!("{face} {px}px");
     let face = HSTRING::from(face);
     let f = unsafe {
@@ -352,14 +398,6 @@ pub fn font(face: &str, px: i32, bold: bool) -> HFONT {
         )
     };
     checked(f, &what)
-}
-
-pub fn delete_font(f: HFONT) {
-    // Fails for a font still selected into a DC (a leak) or a handle that is no longer a
-    // font (deleted twice): either is worth a trace, and the log cannot tell which.
-    if !f.is_invalid() && !unsafe { DeleteObject(HGDIOBJ(f.0)) }.as_bool() {
-        crate::log::error("DeleteObject", "font still selected into a DC (leaked) or already deleted");
-    }
 }
 
 /// `1234567` → `1,234,567` (what the original's `N0` format produced in ja-JP).
@@ -386,9 +424,7 @@ pub fn set_clipboard_text(hwnd: HWND, text: &str) -> windows::core::Result<()> {
         // emptying, so the clipboard is then left empty (the error says the copy failed).
         let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * size_of::<u16>())?;
         let free = |e: windows::core::Error| {
-            if let Err(free_error) = GlobalFree(Some(memory)) {
-                crate::log::error("GlobalFree", free_error);
-            }
+            crate::log::if_err("GlobalFree", global_free(memory));
             e
         };
         let target = GlobalLock(memory).cast::<u16>();
@@ -407,6 +443,17 @@ pub fn set_clipboard_text(hwnd: HWND, text: &str) -> windows::core::Result<()> {
             crate::log::error("CloseClipboard", &e);
         }
         result
+    }
+}
+
+/// Frees memory from `GlobalAlloc`. GlobalFree answers NULL on success and the handle
+/// back on failure; the crate's wrapper reads that NULL as an invalid handle and so
+/// returns `Err` for every success, which this turns the right way round.
+fn global_free(memory: HGLOBAL) -> windows::core::Result<()> {
+    match unsafe { GlobalFree(Some(memory)) } {
+        Err(_) => Ok(()),
+        // Nothing has run since the call: the last error is still GlobalFree's.
+        Ok(_) => Err(windows::core::Error::from_thread()),
     }
 }
 
@@ -622,6 +669,64 @@ mod tests {
         unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 42) };
         drop(data);
         assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 42);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn an_owned_font_is_deleted_when_dropped() {
+        use windows::Win32::Graphics::Gdi::{GetObjectW, HGDIOBJ, LOGFONTW};
+        let font = super::font("Segoe UI", 12, false);
+        let handle = font.handle();
+        let read = || {
+            let mut lf = LOGFONTW::default();
+            unsafe { GetObjectW(HGDIOBJ(handle.0), size_of::<LOGFONTW>() as i32, Some(&raw mut lf as *mut _)) }
+        };
+        assert!(read() > 0, "a live font");
+        drop(font);
+        assert_eq!(read(), 0, "deleted with its owner");
+    }
+
+    #[test]
+    fn global_free_success_is_ok() {
+        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
+        // The crate's own wrapper reads GlobalFree's NULL (success) as an error. Should a
+        // crate update change that, `global_free` has to follow.
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) }.unwrap();
+        assert!(unsafe { windows::Win32::Foundation::GlobalFree(Some(memory)) }.is_err());
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) }.unwrap();
+        assert!(super::global_free(memory).is_ok());
+    }
+
+    #[test]
+    fn user_data_tells_a_failure_from_a_previous_zero() {
+        use super::set_user_data;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE, WINDOW_EX_STYLE,
+            WINDOW_STYLE,
+        };
+        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
+        assert!(set_user_data(gone, 1).is_err(), "not a window");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        // The previous value is 0 here: SetWindowLongPtrW answers 0, which is no failure.
+        assert!(set_user_data(hwnd, 5).is_ok());
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 5);
+        assert!(set_user_data(hwnd, 0).is_ok());
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
