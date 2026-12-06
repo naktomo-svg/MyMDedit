@@ -14,10 +14,10 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_SETFONT, WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_SETFONT, WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -442,6 +442,21 @@ pub fn reported_once(context: &str, what: &str) -> bool {
     REPORTED.with_borrow(|reported| reported.contains(&(context.to_owned(), what.to_owned())))
 }
 
+/// `hwnd`'s client area, or `None` when it cannot be read — never the zeroed rectangle
+/// GetClientRect leaves behind on failure, which laid out or painted from would collapse
+/// everything into the corner. Callers run on every layout or paint, so the failure is
+/// recorded once (`error_once`) as `what`.
+pub fn client_rect(hwnd: HWND, what: &str) -> Option<RECT> {
+    let mut rc = RECT::default();
+    match unsafe { GetClientRect(hwnd, &mut rc) } {
+        Ok(()) => Some(rc),
+        Err(e) => {
+            error_once("GetClientRect", what, e);
+            None
+        }
+    }
+}
+
 /// A created font, or the failure logged (a null HFONT makes the control fall back to
 /// the System font, which is all that can be done about it).
 fn checked(f: HFONT, what: &str) -> OwnedFont {
@@ -639,6 +654,48 @@ pub fn hiword(v: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    /// A client area that cannot be read is `None`, not a zeroed rectangle to lay out or
+    /// paint from; the callers run on every resize step or paint, so it is recorded once.
+    #[test]
+    fn an_unreadable_client_area_is_none_and_recorded_once() {
+        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
+        assert_eq!(super::client_rect(gone, "some layout"), None);
+        assert!(super::reported_once("GetClientRect", "some layout"));
+    }
+
+    /// Calls that fill in a rectangle or point leave it zeroed when they fail; dropping
+    /// their error lays out, paints or opens a menu at the screen's corner. Their result
+    /// must be checked (`win::client_rect`, `popup_origin`, `?`).
+    #[test]
+    fn rectangle_and_point_reads_are_not_discarded() {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let reads = ["GetClientRect", "GetWindowRect", "ClientToScreen", "ScreenToClient", "GetCursorPos"];
+        let mut files = Vec::new();
+        rs_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 10, "the source tree was not found");
+        for path in files {
+            let code = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in code.lines().enumerate() {
+                let Some(rest) = line.trim_start().strip_prefix(["let _ =", ""].concat().as_str()) else { continue };
+                assert!(
+                    !reads.iter().any(|r| rest.contains(r)),
+                    "{}:{}: a rectangle or point read's error is dropped",
+                    path.display(),
+                    n + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_dialog_is_moved_onto_the_work_area() {
         use super::fit_in;

@@ -913,6 +913,30 @@ fn outline_items(entries: &[md_ops::OutlineEntry]) -> Vec<(MENU_ITEM_FLAGS, usiz
         .collect()
 }
 
+/// Where the popup menu `what` opens: its `anchor` (the screen point next to what it
+/// belongs to). When that cannot be read the menu opens at the pointer — the user has just
+/// clicked or typed there, which is nearer than the screen's top-left corner a zeroed
+/// rectangle would give — and with neither it is not shown (`None`). Each failure is
+/// recorded: this runs once per user action, so `log::error` rather than `error_once`.
+fn popup_origin(
+    anchor: windows::core::Result<POINT>,
+    cursor: impl FnOnce() -> windows::core::Result<POINT>,
+    what: &str,
+) -> Option<POINT> {
+    let e = match anchor {
+        Ok(p) => return Some(p),
+        Err(e) => e,
+    };
+    log::error("popup menu anchor", format!("{what}: {e}; opened at the pointer"));
+    cursor().inspect_err(|e| log::error("GetCursorPos", format!("{what}: {e}; menu not shown"))).ok()
+}
+
+/// The pointer's position on screen.
+fn cursor_pos() -> windows::core::Result<POINT> {
+    let mut p = POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }.map(|()| p)
+}
+
 /// The "can't do that now" answer to a click or a key.
 fn beep() {
     unsafe {
@@ -955,9 +979,10 @@ impl App {
     }
 
     pub fn post_command(&self, cmd: u16) {
-        unsafe {
-            let _ = PostMessageW(Some(self.hwnd()), WM_COMMAND, WPARAM(cmd as usize), LPARAM(0));
-        }
+        // A full message queue drops the command: the shortcut then did nothing.
+        log::if_err("PostMessageW", unsafe {
+            PostMessageW(Some(self.hwnd()), WM_COMMAND, WPARAM(cmd as usize), LPARAM(0))
+        });
     }
 
     // ---- window construction ----------------------------------------------------
@@ -1035,11 +1060,12 @@ impl App {
                 // The window text is never drawn (owner-draw) but is the button's
                 // accessible name for screen readers and UI automation.
                 let name = HSTRING::from(b.tip);
-                let _ = SetWindowTextW(*slot, &name);
+                log::if_err("SetWindowTextW", SetWindowTextW(*slot, &name));
             }
             let error_close = self.create_owner_draw_button(hwnd, ID_ERROR_CLOSE)?;
             let close_name = HSTRING::from("閉じる");
-            let _ = SetWindowTextW(error_close, &close_name);
+            log::if_err("SetWindowTextW", SetWindowTextW(error_close, &close_name));
+            // Answers whether it was visible before, not whether it worked.
             let _ = ShowWindow(error_close, SW_HIDE);
 
             let tooltip = CreateWindowExW(
@@ -1280,10 +1306,9 @@ impl App {
             return;
         }
         let s = |v: i32| scale(v, ui.dpi);
-        let mut client = RECT::default();
-        unsafe {
-            let _ = GetClientRect(ui.hwnd, &mut client);
-        }
+        // Unreadable, the previous layout stays: one made from a zeroed rectangle would
+        // hide the editor and the preview. Recorded once, as this runs on every WM_SIZE.
+        let Some(client) = win::client_rect(ui.hwnd, "main window layout") else { return };
         let (w, h) = (client.right, client.bottom);
 
         let toolbar = RECT { left: 0, top: 0, right: w, bottom: s(40) };
@@ -1304,20 +1329,27 @@ impl App {
         let divider = RECT { left: half, top: body_top, right: half + 1, bottom: body_bottom };
         let preview_rect = RECT { left: half + 1, top: body_top, right: w, bottom: body_bottom };
 
-        unsafe {
-            // Toolbar buttons, after a short vertical separator.
-            let mut x = s(8) + s(1) + s(8);
-            let bh = s(30);
-            let by = (toolbar.bottom - bh) / 2;
-            for (hb, b) in ui.buttons.iter().zip(TOOL_BUTTONS.iter()) {
-                let bw = s(b.width);
-                let _ = MoveWindow(*hb, x, by, bw, bh, true);
-                x += bw + s(4);
+        // Every WM_SIZE moves these: a failure is recorded once per control.
+        let move_to = |hwnd: HWND, x: i32, y: i32, w: i32, h: i32, what: &str| {
+            if let Err(e) = unsafe { MoveWindow(hwnd, x, y, w, h, true) } {
+                win::error_once("MoveWindow", what, e);
             }
-            let _ = MoveWindow(ui.editor, editor.left, editor.top, win::width(&editor), win::height(&editor), true);
+        };
+        // Toolbar buttons, after a short vertical separator.
+        let mut x = s(8) + s(1) + s(8);
+        let bh = s(30);
+        let by = (toolbar.bottom - bh) / 2;
+        for (hb, b) in ui.buttons.iter().zip(TOOL_BUTTONS.iter()) {
+            let bw = s(b.width);
+            move_to(*hb, x, by, bw, bh, b.tip);
+            x += bw + s(4);
+        }
+        move_to(ui.editor, editor.left, editor.top, win::width(&editor), win::height(&editor), "editor");
+        unsafe {
+            // ShowWindow answers whether the window was visible before, not whether it worked.
             if error_h > 0 {
                 let size = s(32);
-                let _ = MoveWindow(ui.error_close, w - size - s(8), error.top + (error_h - size) / 2, size, size, true);
+                move_to(ui.error_close, w - size - s(8), error.top + (error_h - size) / 2, size, size, "banner close");
                 let _ = ShowWindow(ui.error_close, SW_SHOW);
             } else {
                 let _ = ShowWindow(ui.error_close, SW_HIDE);
@@ -1521,9 +1553,7 @@ impl App {
             if st.doc.dirty() { format!("{} *", st.doc.name()) } else { st.doc.name().to_owned() }
         };
         let t = HSTRING::from(&title);
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd(), &t);
-        }
+        log::if_err("SetWindowTextW", unsafe { SetWindowTextW(self.hwnd(), &t) });
     }
 
     // ---- errors --------------------------------------------------------------------
@@ -1772,9 +1802,7 @@ impl App {
         }
         // Set before the scope ends: what it would deliver must not appear any more.
         self.close_confirmed.set(true);
-        unsafe {
-            let _ = DestroyWindow(self.hwnd());
-        }
+        log::if_err("DestroyWindow", unsafe { DestroyWindow(self.hwnd()) });
     }
 
     /// Whether the session may end. With unsaved changes, the shutdown screen is given a
@@ -1824,9 +1852,7 @@ impl App {
             // Set before the scope ends, so it delivers nothing to a closing window.
             self.close_confirmed.set(true);
             drop(modal);
-            unsafe {
-                let _ = DestroyWindow(self.hwnd());
-            }
+            log::if_err("DestroyWindow", unsafe { DestroyWindow(self.hwnd()) });
         }
         // Otherwise what waited for the prompt is handed over as `modal` ends.
     }
@@ -1892,21 +1918,31 @@ impl App {
         let Some(menu) = self.popup_menu(items.iter().map(|(flags, id, label)| (*flags, *id, label.as_str()))) else {
             return;
         };
-        let cmd = unsafe {
+        let editor_origin = || {
             let mut origin = POINT::default();
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(editor.hwnd(), &mut origin);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                origin.x,
-                origin.y,
-                None,
-                self.hwnd(),
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0 as usize
+            // FALSE is all it reports; no last error is documented.
+            if unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(editor.hwnd(), &mut origin) }.as_bool() {
+                Ok(origin)
+            } else {
+                Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "ClientToScreen failed"))
+            }
         };
+        let cmd = match popup_origin(editor_origin(), cursor_pos, "見出しへ移動") {
+            Some(origin) => unsafe {
+                TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                    origin.x,
+                    origin.y,
+                    None,
+                    self.hwnd(),
+                    None,
+                )
+                .0 as usize
+            },
+            None => 0,
+        };
+        log::if_err("DestroyMenu", unsafe { DestroyMenu(menu) });
         if let Some(h) = cmd.checked_sub(1).and_then(|i| headings.get(i)) {
             self.select_and_reveal(h.line_start, 0);
         }
@@ -1974,21 +2010,26 @@ impl App {
                 ]
             };
             let menu = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text)))?;
-            let cmd = unsafe {
+            let below_button = || {
                 let mut rc = RECT::default();
-                let _ = GetWindowRect(button, &mut rc);
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                    rc.left,
-                    rc.bottom,
-                    None,
-                    ui.hwnd,
-                    None,
-                );
-                let _ = DestroyMenu(menu);
-                cmd.0
+                unsafe { GetWindowRect(button, &mut rc) }.map(|()| POINT { x: rc.left, y: rc.bottom })
             };
+            let cmd = match popup_origin(below_button(), cursor_pos, "toolbar button menu") {
+                Some(origin) => unsafe {
+                    TrackPopupMenu(
+                        menu,
+                        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                        origin.x,
+                        origin.y,
+                        None,
+                        ui.hwnd,
+                        None,
+                    )
+                    .0
+                },
+                None => 0,
+            };
+            log::if_err("DestroyMenu", unsafe { DestroyMenu(menu) });
             // TrackPopupMenu answers 0 for "none chosen"; the ids are this menu's own u16s.
             u16::try_from(cmd).ok().filter(|&c| c != 0)
         };
@@ -2136,8 +2177,9 @@ impl App {
         let ui = self.ui.get();
         self.create_fonts();
         send(ui.tooltip, TTM_SETMAXTIPWIDTH, 0, tooltip_width(dpi));
-        unsafe {
-            let _ = SetWindowPos(
+        // Unmoved, the window keeps its old pixel size at the new DPI; laid out all the same.
+        log::if_err("SetWindowPos", unsafe {
+            SetWindowPos(
                 ui.hwnd,
                 None,
                 suggested.left,
@@ -2145,8 +2187,8 @@ impl App {
                 win::width(suggested),
                 win::height(suggested),
                 SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+            )
+        });
         self.layout();
     }
 }
@@ -2451,7 +2493,11 @@ unsafe extern "system" fn button_proc(
                         hwndTrack: hwnd,
                         dwHoverTime: 0,
                     };
-                    let _ = TrackMouseEvent(&mut tme);
+                    // Without it no WM_MOUSELEAVE comes and the hover highlight stays. Every
+                    // move onto a button asks, so a failure is recorded once.
+                    if let Err(e) = TrackMouseEvent(&mut tme) {
+                        win::error_once("TrackMouseEvent", "toolbar hover", e);
+                    }
                     if !previous.is_invalid() {
                         let _ = InvalidateRect(Some(previous), None, false);
                     }
@@ -2473,6 +2519,19 @@ unsafe extern "system" fn button_proc(
 #[cfg(test)]
 mod tests {
     use super::push_banner_message;
+
+    /// A popup menu whose anchor cannot be read opens at the pointer, not at the screen's
+    /// top-left corner (a zeroed rectangle); with neither, it is not shown at all.
+    #[test]
+    fn a_popup_without_its_anchor_opens_at_the_pointer_or_not_at_all() {
+        use windows::Win32::Foundation::{E_FAIL, POINT};
+        let fail = || Err(windows::core::Error::new(E_FAIL, "test"));
+        let at = |x, y| POINT { x, y };
+        let anchored = super::popup_origin(Ok(at(10, 20)), || panic!("not asked for"), "test menu");
+        assert_eq!(anchored, Some(at(10, 20)));
+        assert_eq!(super::popup_origin(fail(), || Ok(at(300, 400)), "test menu"), Some(at(300, 400)));
+        assert_eq!(super::popup_origin(fail(), fail, "test menu"), None);
+    }
 
     /// A timer that cannot be started is tried again on every WM_SIZE (each resize step):
     /// its failure is recorded once (`win::error_once`), not on every try.
