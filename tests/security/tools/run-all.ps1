@@ -149,8 +149,9 @@ foreach ($name in $cases.Keys) {
         if ($LASTEXITCODE -ne 0) { $fail.Add('netlog') }
     } else { $fail.Add('no netlog (observation broken)') }
 
-    # stderr
-    $err = Get-Content "$dir\stderr.txt" -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'superseded or blocked navigation' }
+    # stderr. Read whole: the guard's own cancels and overtaken renders are no longer
+    # logged, so nothing routine needs filtering out before the checks below.
+    $err = Get-Content "$dir\stderr.txt" -ErrorAction SilentlyContinue
     foreach ($pat in @($c.stderr)) { if ($pat -and -not ($err -match $pat)) { $fail.Add("stderr lacks $pat") } }
     if ($err -match 'panic|PreviewSecurity|安全確認に失敗') { $fail.Add('preview stopped or panicked') }
 
