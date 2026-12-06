@@ -79,6 +79,9 @@ pub struct Preview {
     pending_since: Option<std::time::Instant>,
     /// Id of the newest navigation we started and the guard let through.
     latest_id: u64,
+    /// What the guard decided about the navigations that have not completed yet, so
+    /// NavigationCompleted can tell its own cancels from failures nobody caused.
+    decided: DecidedNavigations,
     update_failure_reported: bool,
     navigation_failure_reported: bool,
     /// The ticket of the zoom/scroll script in flight, if any. A ticket rather than a
@@ -136,6 +139,8 @@ impl Preview {
     fn forget_controller(&mut self) -> Option<ICoreWebView2Controller> {
         self.ready = None;
         self.reset_in_flight();
+        // The next controller numbers its navigations afresh.
+        self.decided = DecidedNavigations::default();
         self.generation = self.generation.wrapping_add(1);
         self.controller.take()
     }
@@ -372,6 +377,66 @@ fn navigation_allowed(pending_self: u32, uri: &str) -> bool {
     pending_self > 0 && !uses_blocked_scheme(uri)
 }
 
+/// What the guard did with a navigation. Recorded only after deciding, and read only by
+/// NavigationCompleted's logging: it never feeds back into the guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardDecision {
+    Allowed,
+    /// A copy button, or a navigation the guard blocked (and recorded as blocked).
+    Cancelled,
+}
+
+/// How many decisions are kept. A navigation normally completes within moments and
+/// leaves the list then; this only bounds the ones that never do.
+const DECIDED_KEPT: usize = 32;
+
+/// The guard's decisions about navigations that have not completed yet, by id.
+#[derive(Default)]
+struct DecidedNavigations(std::collections::VecDeque<(u64, GuardDecision)>);
+
+impl DecidedNavigations {
+    fn record(&mut self, id: u64, decision: GuardDecision) {
+        if self.0.len() >= DECIDED_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, decision));
+    }
+
+    /// The decision about `id`, which leaves the list: a navigation completes once.
+    fn take(&mut self, id: u64) -> Option<GuardDecision> {
+        let at = self.0.iter().position(|&(i, _)| i == id)?;
+        self.0.remove(at).map(|(_, d)| d)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FailedNavigation {
+    /// Routine, so not recorded: the guard cancelled it (WebView2 reports every cancel
+    /// as a failed completion, a copy button's on every click; a blocked one was already
+    /// recorded as `PreviewNavigationBlocked`), or a newer render of ours overtook it.
+    Expected,
+    /// The newest render of ours: the user is told (once).
+    Newest,
+    /// Neither let through nor cancelled by the guard: not routine, so recorded.
+    Unknown,
+}
+
+/// Sorts a failed NavigationCompleted. `newest`: it carries the id of the newest render
+/// the guard let through, and no newer one is on its way.
+fn classify_failed_navigation(decision: Option<GuardDecision>, newest: bool) -> FailedNavigation {
+    match decision {
+        Some(GuardDecision::Cancelled) => FailedNavigation::Expected,
+        _ if newest => FailedNavigation::Newest,
+        Some(GuardDecision::Allowed) => FailedNavigation::Expected,
+        None => FailedNavigation::Unknown,
+    }
+}
+
 /// Whether a request the preview makes may go out. The same denylist as the guard
 /// (our own document is a `data:` URI and never matches), with one exception: https
 /// images, the risk accepted in `render.rs`'s CSP comment. Everything else on a
@@ -441,15 +506,18 @@ fn allow_navigation(args: &ICoreWebView2NavigationStartingEventArgs) -> windows:
     // copying can put up the error banner.
     if render::is_copy_link(&uri) {
         app.copy_code_block(&uri);
+        app.preview.borrow_mut().decided.record(id, GuardDecision::Cancelled);
         return Ok(false);
     }
     let mut p = app.preview.borrow_mut();
     if !navigation_allowed(p.pending_now(), &uri) {
         log::error("PreviewNavigationBlocked", format!("blocked navigation to {}", describe_uri(&uri)));
+        p.decided.record(id, GuardDecision::Cancelled);
         return Ok(false);
     }
     p.pending_self -= 1;
     p.latest_id = id;
+    p.decided.record(id, GuardDecision::Allowed);
     Ok(true)
 }
 
@@ -890,24 +958,31 @@ fn on_navigation_completed(args: &ICoreWebView2NavigationCompletedEventArgs) -> 
         args.WebErrorStatus(&mut status)?;
     }
     let app = app();
+    let decision = app.preview.borrow_mut().decided.take(id);
     if !ok.as_bool() {
-        // A render superseded by a newer one, and a hostile navigation the guard
-        // cancelled, both land here as routine failures — only the newest render we
-        // started is worth telling the user about.
+        // Every navigation the guard cancels lands here (a copy button on every click),
+        // as does a render a newer one overtook: routine, and not recorded. Only the
+        // newest render we started is worth telling the user about.
         let report = {
             let mut p = app.preview.borrow_mut();
-            if p.pending_now() > 0 || id != p.latest_id {
-                log::error(
-                    "PreviewNavigationCompleted",
-                    format!("superseded or blocked navigation {id}: {}", status.0),
-                );
-                false
-            } else if p.navigation_failure_reported {
-                log::error("PreviewNavigationCompleted", format!("navigation failed: {}", status.0));
-                false
-            } else {
-                p.navigation_failure_reported = true;
-                true
+            let newest = p.pending_now() == 0 && id == p.latest_id;
+            match classify_failed_navigation(decision, newest) {
+                FailedNavigation::Expected => false,
+                FailedNavigation::Unknown => {
+                    log::error(
+                        "PreviewNavigationCompleted",
+                        format!("navigation {id} the guard never decided on failed: {}", status.0),
+                    );
+                    false
+                }
+                FailedNavigation::Newest if p.navigation_failure_reported => {
+                    log::error("PreviewNavigationCompleted", format!("navigation failed: {}", status.0));
+                    false
+                }
+                FailedNavigation::Newest => {
+                    p.navigation_failure_reported = true;
+                    true
+                }
             }
         };
         if report {
@@ -1307,5 +1382,54 @@ mod tests {
     fn truncates_long_uris() {
         assert_eq!(describe_uri(""), "(uri なし)");
         assert!(describe_uri(&"a".repeat(500)).ends_with("…(以下省略)"));
+    }
+
+    /// Every navigation the guard cancels comes back through NavigationCompleted as a
+    /// failure (status 14, OPERATION_CANCELED): a copy button's on every click. The
+    /// guard's own cancels and renders a newer one overtook are routine, and recording
+    /// them filled error.log; a failure the guard never decided on still is recorded.
+    #[test]
+    fn only_failures_the_guard_did_not_cause_are_recorded() {
+        use FailedNavigation::*;
+        use GuardDecision::*;
+        // A copy button, or a hostile navigation (already recorded as blocked).
+        assert_eq!(classify_failed_navigation(Some(Cancelled), false), Expected);
+        // Never the newest render, even should its id match: the guard cancelled it.
+        assert_eq!(classify_failed_navigation(Some(Cancelled), true), Expected);
+        // A render of ours a newer one overtook.
+        assert_eq!(classify_failed_navigation(Some(Allowed), false), Expected);
+        // The newest render failing is what the user is told about.
+        assert_eq!(classify_failed_navigation(Some(Allowed), true), Newest);
+        assert_eq!(classify_failed_navigation(None, true), Newest);
+        // Nothing the guard let through or cancelled: not routine, so recorded.
+        assert_eq!(classify_failed_navigation(None, false), Unknown);
+    }
+
+    #[test]
+    fn decided_navigations_are_found_once_and_bounded() {
+        let mut d = DecidedNavigations::default();
+        d.record(3, GuardDecision::Cancelled);
+        d.record(4, GuardDecision::Allowed);
+        assert_eq!(d.take(3), Some(GuardDecision::Cancelled));
+        // Each navigation completes once; a second completion for it is not the guard's.
+        assert_eq!(d.take(3), None);
+        assert_eq!(d.take(4), Some(GuardDecision::Allowed));
+        // A navigation that never completes cannot grow it forever: the oldest go first.
+        for id in 0..(DECIDED_KEPT as u64 + 5) {
+            d.record(id, GuardDecision::Cancelled);
+        }
+        assert_eq!(d.len(), DECIDED_KEPT);
+        assert_eq!(d.take(0), None);
+        assert_eq!(d.take(DECIDED_KEPT as u64 + 4), Some(GuardDecision::Cancelled));
+    }
+
+    /// A new controller numbers its navigations afresh: the old one's decisions must not
+    /// silence (or explain) the new one's failures.
+    #[test]
+    fn forgetting_the_controller_forgets_its_decisions() {
+        let mut p = Preview::default();
+        p.decided.record(1, GuardDecision::Cancelled);
+        p.forget_controller();
+        assert_eq!(p.decided.take(1), None);
     }
 }
