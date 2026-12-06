@@ -684,6 +684,45 @@ mod doc_state {
 
 use doc_state::DocState;
 
+/// The window's handles. A module of its own so that `Cell::set` is out of reach: `ui` is
+/// written back only through `update` (`App::update_ui`), never as a get/set pair between
+/// which a re-entrant call could change a field that the `set` then overwrites.
+mod ui_cell {
+    use std::cell::Cell;
+
+    use super::Ui;
+
+    #[derive(Default)]
+    pub(super) struct UiCell(Cell<Ui>);
+
+    impl UiCell {
+        pub(super) fn get(&self) -> Ui {
+            self.0.get()
+        }
+
+        /// `f` gets the current value, and what it leaves is the new one.
+        pub(super) fn update(&self, f: impl FnOnce(&mut Ui)) {
+            let mut ui = self.0.get();
+            f(&mut ui);
+            self.0.set(ui);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::UiCell;
+
+        #[test]
+        fn an_update_keeps_what_it_does_not_change() {
+            let cell = UiCell::default();
+            cell.update(|ui| ui.dpi = 144);
+            cell.update(|ui| ui.fonts = Default::default());
+            assert_eq!(cell.get().dpi, 144);
+        }
+    }
+}
+use ui_cell::UiCell;
+
 mod find;
 use find::FindState;
 
@@ -753,7 +792,7 @@ impl Drop for ModalScope<'_> {
 }
 
 pub struct App {
-    ui: Cell<Ui>,
+    ui: UiCell,
     /// The fonts whose handles `ui.fonts` holds; `None` until the window is built.
     fonts: Cell<Option<FontOwners>>,
     /// The current theme's colors. A `Cell`, not part of `state`: `main_proc` reads it for
@@ -814,7 +853,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
     theme::set_app_dark_mode(dark);
 
     let app = Rc::new(App {
-        ui: Cell::new(Ui::default()),
+        ui: UiCell::default(),
         fonts: Cell::new(None),
         palette: Cell::new(Palette::new(dark)),
         state: RefCell::new(State {
@@ -976,14 +1015,12 @@ impl App {
         self.ui.get().hwnd
     }
 
-    /// The only way `ui` changes after the window is built. `f` gets the current value
-    /// and nothing can run between the read and the write back, so a field another path
+    /// The only way `ui` changes (`UiCell` has no other). `f` gets the current value and
+    /// nothing can run between the read and the write back, so a field another path
     /// changed in the meantime (the find dialog's handle, cleared by FR_DIALOGTERM) is
     /// never overwritten with a stale copy. `f` must not call into `App` or Win32.
     fn update_ui(&self, f: impl FnOnce(&mut Ui)) {
-        let mut ui = self.ui.get();
-        f(&mut ui);
-        self.ui.set(ui);
+        self.ui.update(f);
     }
 
     pub fn main_hwnd(&self) -> HWND {
@@ -1123,7 +1160,7 @@ impl App {
 
             self.find.init();
 
-            self.ui.set(Ui {
+            let built = Ui {
                 hwnd,
                 editor: editor.hwnd(),
                 tooltip,
@@ -1133,7 +1170,8 @@ impl App {
                 accel,
                 dpi,
                 fonts: Fonts::default(),
-            });
+            };
+            self.update_ui(|ui| *ui = built);
             self.create_fonts();
             // `reapply_display` minus the render: there is no preview yet, and the first
             // render follows the document's load.
@@ -3071,14 +3109,5 @@ mod tests {
         };
         assert_eq!(early(), None);
         assert!(!flag.get());
-    }
-
-    /// Once the window is built, `ui` is written back only by `update_ui`, whose closure
-    /// leaves no room for a re-entrant call between the read and the write. The other
-    /// write is `create_window`'s first one.
-    #[test]
-    fn ui_is_written_back_only_by_update_ui() {
-        let writes = all_sources().matches(concat!(".ui", ".set(")).count();
-        assert_eq!(writes, 2, "write `ui` through `App::update_ui`, not a get/set pair");
     }
 }
