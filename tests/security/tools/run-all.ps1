@@ -35,7 +35,12 @@ if (-not (Test-Path $exe)) { throw "build first: cargo build" }
 # $inRenderer: no record is possible. Chromium itself refuses a link from the data: page to
 # file: or to a data: URL inside the renderer, so neither NavigationStarting nor
 # WebResourceRequested (nor any other WebView2 event) ever sees it; only the focus shows
-# the click arrived. The tcp/netlog/process checks still cover what such a link could do.
+# the click arrived. Should such a link get through after all, the page navigates away:
+# this link or a later one loses its focus or vanishes, and the payload fails (a failed
+# load also leaves PreviewNavigationCompleted, which fails it too). Should it reach the
+# guard instead, it is still stopped: one more PreviewNavigationBlocked line, not a
+# failure. The netlog check runs for every payload; the TCP table only where tcpRequire
+# is set (unc-leak, not nav-click).
 # A link whose href does not resolve against data: (a relative or backslash path) is
 # different: the browser rewrites it to about:blank#blocked, which the guard does log.
 $inRenderer = '(refused inside Chromium; no WebView2 event)'
@@ -199,7 +204,6 @@ foreach ($name in $cases.Keys) {
     $marks = [ordered]@{}
     if ($c.clicks) {
         foreach ($t in $c.clicks.Keys) {
-            $script:clickMark = $null
             $why = Invoke-Click $t $readyBy
             $marks[$t] = $script:clickMark
             if ($why) { $fail.Add($why) }
@@ -233,11 +237,15 @@ foreach ($name in $cases.Keys) {
     # Neither a guard-cancelled navigation nor an overtaken render is worth a record (#52):
     # one here means either is logged again, or the page itself failed to load.
     foreach ($l in $err -match 'PreviewNavigationCompleted') { $fail.Add("stderr: $l") }
-    # Each click's own record: a whole line, after the click began, claimed only once.
+    # Each click's own record: a whole line, after the click began, claimed only once —
+    # first come, first served in click order. So when one of several same-worded records
+    # is missing, the FAIL names the later link: with COPYFORGED's record missing,
+    # COPYFORGED takes COPYHOST's line and COPYHOST is the one reported "no record".
+    # A click that failed is checked too, so it reports both why and "no record".
     $claimed = [System.Collections.Generic.HashSet[int]]::new()
     foreach ($t in $marks.Keys) {
         $want = $c.clicks[$t]
-        if ($want -eq $inRenderer -or $null -eq $marks[$t]) { continue }   # unclicked: failed above
+        if ($want -eq $inRenderer) { continue }
         if ($marks[$t] -lt 0) { $fail.Add("${t}: stderr unreadable before the click"); continue }
         $hit = -1
         for ($i = $marks[$t]; $i -lt $err.Count; $i++) {

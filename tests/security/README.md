@@ -23,9 +23,13 @@ PASS/FAIL を出す。陽性対照（https の画像）が観測できないと�
 フォーカスのなかったリンクが、クリックの後にキーボードフォーカスを持つこと（UIA の `HasKeyboardFocus`）で見る。
 止められたことは、そのリンクに対応する記録（`PreviewNavigationBlocked: blocked navigation to <URI>`、
 `PreviewDownloadBlocked`、`PreviewCopyIgnored`、`PreviewNewWindowBlocked: … <URI>`）が、そのクリックの後の
-stderr に 1 行あることで見る。同じ文言の記録が出るリンク（コピーのリンク 2 つなど）は、それぞれ別の行が要る。
+stderr に 1 行あることで見る。同じ文言の記録が出るリンク（コピーのリンク 2 つなど）は、それぞれ別の行が要る
+（1 つ欠けたときに「記録がない」と名前が出るのは、後にクリックしたほうのリンク）。
 `file:` へのリンク（`\\host\…` も `file://host/…` になる）と `data:` へのリンクは、Chromium がレンダラーの中で
-拒否し、WebView2 のイベントにならないので記録はない。フォーカスだけを確かめる（通信は netlog と TCP 表で見る）。
+拒否し、WebView2 のイベントにならないので記録はない。フォーカスだけを確かめる。これが止められずに遷移した
+ときは、ページが入れ替わってこのリンクか後のリンクのフォーカスの確認が落ち、読み込みに失敗すれば
+`PreviewNavigationCompleted` でも落ちる（ガードに届いて止められたなら、記録が 1 行増えるだけで合格のまま）。
+TCP 表を見るのは `unc-leak` だけで、`nav-click` では見ていない。
 解決できない href（`\host\…` のような相対パス）は `about:blank#blocked` への遷移になり、ガードが記録する。
 どのペイロードでも `PreviewNavigationCompleted` が stderr に出たら FAIL にする（ガードが取り消した遷移は記録しない）。
 
