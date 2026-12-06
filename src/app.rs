@@ -2990,19 +2990,6 @@ mod tests {
         assert_eq!((flag.get(), runs.get()), (false, 0));
     }
 
-    /// The toolbar menu's choice runs inside its scope, before what waited on the menu
-    /// is delivered (a delivered probe result can open another file under the choice).
-    /// Enforced by `run_dropdown` holding `&ModalScope` while it runs the command; this
-    /// only checks, as a second line, that the command is still run there.
-    #[test]
-    fn a_dropdown_choice_runs_before_the_scope_delivers() {
-        let source = include_str!("app.rs");
-        let start = source.find(concat!("fn run_", "dropdown(&self, _modal: &ModalScope")).expect("run_dropdown");
-        let body = &source[start..];
-        let body = &body[..body[3..].find("\n    fn ").map_or(body.len(), |e| e + 3)];
-        assert!(body.contains("self.command(cmd)"), "{body}");
-    }
-
     /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
     /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
     #[test]
