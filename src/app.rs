@@ -1648,16 +1648,25 @@ impl App {
         if self.scroll_timer_on.replace(on) == on {
             return;
         }
-        unsafe {
-            if on {
-                if SetTimer(Some(self.hwnd()), TIMER_SCROLL_SYNC, 50, None) == 0 {
-                    log::error("SetTimer", windows::core::Error::from_thread());
-                    self.scroll_timer_on.set(false);
-                }
-            } else if let Err(e) = KillTimer(Some(self.hwnd()), TIMER_SCROLL_SYNC) {
-                log::error("KillTimer", &e);
+        if on {
+            if !Self::start_scroll_timer(self.hwnd()) {
+                self.scroll_timer_on.set(false);
             }
+        } else if let Err(e) = unsafe { KillTimer(Some(self.hwnd()), TIMER_SCROLL_SYNC) } {
+            log::error("KillTimer", &e);
         }
+    }
+
+    /// Starts the scroll-sync timer on `hwnd`; whether it started. A timer that did not
+    /// start is tried again on the next WM_SIZE (each step of a resize) — the lack of
+    /// timers that refused it can clear, and then the preview follows again — so its
+    /// failure is recorded once (`win::error_once`), not on every try.
+    fn start_scroll_timer(hwnd: HWND) -> bool {
+        let started = unsafe { SetTimer(Some(hwnd), TIMER_SCROLL_SYNC, 50, None) } != 0;
+        if !started {
+            win::error_once("SetTimer", "scroll sync", windows::core::Error::from_thread());
+        }
+        started
     }
 
     fn poll_scroll(&self) {
@@ -2461,6 +2470,15 @@ unsafe extern "system" fn button_proc(
 #[cfg(test)]
 mod tests {
     use super::push_banner_message;
+
+    /// A timer that cannot be started is tried again on every WM_SIZE (each resize step):
+    /// its failure is recorded once (`win::error_once`), not on every try.
+    #[test]
+    fn a_scroll_timer_that_cannot_start_is_recorded_once() {
+        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
+        assert!(!super::App::start_scroll_timer(gone));
+        assert!(crate::win::reported_once("SetTimer", "scroll sync"));
+    }
 
     /// Every `.rs` file under `src/app/` (path relative to it, `/`-separated) and its text,
     /// for a source check to count across `app.rs` and its children alike, so that moving

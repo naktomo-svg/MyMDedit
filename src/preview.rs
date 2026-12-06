@@ -1094,9 +1094,7 @@ pub fn sync_view(this: &App) {
     // The ticket travels with the completion, as the generation does with ProcessFailed:
     // one that arrives after a crash or close is about a script already forgotten.
     let handler = ExecuteScriptCompletedHandler::create(Box::new(move |result, _| {
-        if let Err(e) = result {
-            log::error("ExecuteScript", e);
-        }
+        record_script(SCRIPT_COMPLETION, result);
         let app = app();
         let again = app.preview.borrow_mut().finish_script(ticket);
         if again {
@@ -1106,12 +1104,27 @@ pub fn sync_view(this: &App) {
     }));
     // Recorded, not shown: a preview that fails to zoom/scroll degrades visibly on its
     // own, and a banner per scroll tick would be noise.
-    if let Err(e) = unsafe { webview.ExecuteScript(&HSTRING::from(script), &handler) } {
-        log::error("ExecuteScript", e);
+    let result = unsafe { webview.ExecuteScript(&HSTRING::from(script), &handler) };
+    if result.is_err() {
         let mut p = this.preview.borrow_mut();
         if p.script_in_flight == Some(ticket) {
             p.script_in_flight = None;
         }
+    }
+    record_script(SCRIPT_CALL, result);
+}
+
+/// The scroll-sync script's call to `ExecuteScript` (`what` for `record_script`).
+const SCRIPT_CALL: &str = "scroll sync call";
+/// The scroll-sync script's completion (`what` for `record_script`).
+const SCRIPT_COMPLETION: &str = "scroll sync completion";
+
+/// Records a failure of the scroll-sync script, at `SCRIPT_CALL` or `SCRIPT_COMPLETION`.
+/// The script runs on every scroll tick and zoom step, so a failure is recorded once per
+/// place (`win::error_once`), not on every run.
+fn record_script(what: &str, result: windows::core::Result<()>) {
+    if let Err(e) = result {
+        crate::win::error_once("ExecuteScript", what, e);
     }
 }
 
@@ -1205,6 +1218,27 @@ mod tests {
     fn a_failed_move_notification_is_recorded_once() {
         record_moved(Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "test")));
         assert!(crate::win::reported_once("Preview NotifyParentWindowPositionChanged", "preview position"));
+    }
+
+    /// `sync_view` runs on every scroll tick and zoom step: a failing script would
+    /// otherwise write to error.log each time. The call and the completion are separate
+    /// places, so that one's failure does not hide the other's.
+    #[test]
+    fn a_failed_scroll_sync_script_is_recorded_once_per_place() {
+        let failed = || Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "test"));
+        record_script(SCRIPT_CALL, failed());
+        assert!(crate::win::reported_once("ExecuteScript", SCRIPT_CALL));
+        assert!(!crate::win::reported_once("ExecuteScript", SCRIPT_COMPLETION));
+        record_script(SCRIPT_COMPLETION, failed());
+        assert!(crate::win::reported_once("ExecuteScript", SCRIPT_COMPLETION));
+    }
+
+    #[test]
+    fn a_successful_scroll_sync_script_records_nothing() {
+        record_script(SCRIPT_CALL, Ok(()));
+        record_script(SCRIPT_COMPLETION, Ok(()));
+        assert!(!crate::win::reported_once("ExecuteScript", SCRIPT_CALL));
+        assert!(!crate::win::reported_once("ExecuteScript", SCRIPT_COMPLETION));
     }
 
     #[test]
