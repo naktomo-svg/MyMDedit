@@ -197,8 +197,14 @@ impl App {
         if flags.contains(FR_REPLACEALL) {
             let Ok(text) = editor.text().inspect_err(|e| log::error("find_or_replace", e)) else { return };
             let matches = search::find_all(&text, &query, case, whole);
-            let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
+            if matches.is_empty() {
                 self.find_message_box(modal, "一致する文字列が見つかりませんでした");
+                return;
+            }
+            // `None` from here on is find_all's list not fitting the text it came from: a
+            // bug, not "not found", so it is recorded and nothing is replaced.
+            let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
+                log::error("find_or_replace", "replace_all refused the match list find_all returned");
                 return;
             };
             // One replacement over the span covering every match: one undo step, one
