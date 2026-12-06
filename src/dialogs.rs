@@ -394,18 +394,62 @@ pub fn choose_color(
     }
 }
 
+/// The family name an enumeration reported, or `None` for an empty name and for the
+/// '@'-prefixed families, which are the vertical-writing variants of CJK fonts.
+fn listed_face(lf: &LOGFONTW) -> Option<String> {
+    let face = &lf.lfFaceName;
+    let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+    let name = String::from_utf16_lossy(&face[..len]);
+    (!name.is_empty() && !name.starts_with('@')).then_some(name)
+}
+
 unsafe extern "system" fn font_proc(lf: *const LOGFONTW, _tm: *const TEXTMETRICW, _type: u32, lparam: LPARAM) -> i32 {
     unsafe {
         let names = &mut *(lparam.0 as *mut Vec<String>);
-        let face = &(*lf).lfFaceName;
-        let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
-        let name = String::from_utf16_lossy(&face[..len]);
-        // '@'-prefixed families are the vertical-writing variants of CJK fonts.
-        if !name.is_empty() && !name.starts_with('@') {
-            names.push(name);
-        }
+        names.extend(listed_face(&*lf));
     }
     1
+}
+
+unsafe extern "system" fn first_face_proc(
+    lf: *const LOGFONTW,
+    _tm: *const TEXTMETRICW,
+    _type: u32,
+    lparam: LPARAM,
+) -> i32 {
+    unsafe {
+        let found = &mut *(lparam.0 as *mut Option<String>);
+        *found = listed_face(&*lf);
+        // Stop at the first family reported.
+        i32::from(found.is_none())
+    }
+}
+
+/// The name GDI lists the installed family `name` under, or `None` when no family goes by
+/// that name. A family has a name per language and the full enumeration
+/// (`installed_fonts`) reports only one of them — the user's language's, so メイリオ and
+/// not Meiryo on a Japanese system — while GDI matches a requested face name against all
+/// of them: asking it for the one family is what tells "Meiryo" is installed.
+fn family_face(name: &str) -> Option<String> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let mut lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+    // A name that does not fit with its terminator, or that a NUL would cut short, would be
+    // asked for as some other name.
+    if units.is_empty() || units.len() >= lf.lfFaceName.len() || units.contains(&0) {
+        return None;
+    }
+    lf.lfFaceName[..units.len()].copy_from_slice(&units);
+    let mut found: Option<String> = None;
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            log::error("family_face", "GetDC failed");
+            return None;
+        }
+        EnumFontFamiliesExW(hdc, &lf, Some(first_face_proc), LPARAM(&mut found as *mut _ as isize), 0);
+        ReleaseDC(None, hdc);
+    }
+    found
 }
 
 /// Every installed font family, sorted and deduplicated. Empty on failure.
@@ -436,7 +480,22 @@ pub fn installed_fonts() -> Vec<String> {
 /// `settings::unquoted_font_name` and the name inside is trimmed, as the settings check and
 /// the preview's CSS (`render::format_css_font_family`) read it: the editor asks for the
 /// same font the preview does.
+///
+/// A name `installed` does not hold is asked of GDI (`family_face`), which knows a family
+/// by its name in every language: "Meiryo" resolves to the メイリオ the list holds on a
+/// Japanese system, and the editor gets that listed name.
 pub fn resolve_font<'a>(list: &'a str, installed: &[String], fallback: &'a str) -> String {
+    resolve_font_by(list, installed, fallback, family_face)
+}
+
+/// `resolve_font` with GDI's lookup of a family by any of its names passed in as
+/// `family_face`, so the choice can be tested without the fonts of the machine.
+fn resolve_font_by<'a>(
+    list: &'a str,
+    installed: &[String],
+    fallback: &'a str,
+    family_face: impl Fn(&str) -> Option<String>,
+) -> String {
     let candidates: Vec<&str> = list
         .split(',')
         .map(str::trim)
@@ -445,9 +504,10 @@ pub fn resolve_font<'a>(list: &'a str, installed: &[String], fallback: &'a str) 
         .collect();
     candidates
         .iter()
-        .find(|c| installed.iter().any(|f| f.eq_ignore_ascii_case(c)))
-        .or(candidates.first().filter(|_| installed.is_empty()))
-        .map(|s| s.to_string())
+        .find_map(|&c| {
+            if installed.iter().any(|f| f.eq_ignore_ascii_case(c)) { Some(c.to_string()) } else { family_face(c) }
+        })
+        .or_else(|| candidates.first().filter(|_| installed.is_empty()).map(|s| s.to_string()))
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -504,8 +564,23 @@ mod tests {
     #[test]
     fn resolves_first_installed_font() {
         let installed = vec!["Consolas".to_string(), "Segoe UI".to_string()];
-        assert_eq!(resolve_font("Cascadia Mono, Consolas", &installed, "x"), "Consolas");
-        assert_eq!(resolve_font("Nope", &installed, "Segoe UI"), "Segoe UI");
+        assert_eq!(resolve_font_by("Cascadia Mono, Consolas", &installed, "x", no_gdi), "Consolas");
+        assert_eq!(resolve_font_by("Nope", &installed, "Segoe UI", no_gdi), "Segoe UI");
+    }
+
+    /// GDI that knows no family beyond the list, so the tests do not depend on the fonts
+    /// of the machine they run on.
+    fn no_gdi(_: &str) -> Option<String> {
+        None
+    }
+
+    /// The real lookup refuses a name it would have to ask for as some other name, before
+    /// asking GDI anything.
+    #[test]
+    fn family_face_refuses_names_lf_face_name_cannot_hold() {
+        assert_eq!(family_face(""), None);
+        assert_eq!(family_face(&"x".repeat(32)), None);
+        assert_eq!(family_face("Consolas\0"), None);
     }
 
     /// Quotes come off by `settings::unquoted_font_name`, the rule the settings check and
@@ -514,12 +589,35 @@ mod tests {
     #[test]
     fn a_quoted_name_is_read_as_the_settings_and_the_preview_read_it() {
         let installed = vec!["Meiryo".to_string(), "Yu Gothic UI".to_string()];
-        assert_eq!(resolve_font("' Meiryo ', Consolas", &installed, "x"), "Meiryo");
-        assert_eq!(resolve_font("\"Yu Gothic UI\"", &installed, "x"), "Yu Gothic UI");
+        assert_eq!(resolve_font_by("' Meiryo ', Consolas", &installed, "x", no_gdi), "Meiryo");
+        assert_eq!(resolve_font_by("\"Yu Gothic UI\"", &installed, "x", no_gdi), "Yu Gothic UI");
         // Nothing installed is known (enumeration failed): the first name, unquoted.
-        assert_eq!(resolve_font("' Meiryo ', Consolas", &[], "x"), "Meiryo");
+        assert_eq!(resolve_font_by("' Meiryo ', Consolas", &[], "x", no_gdi), "Meiryo");
         // Quotes that are not one matching pair are part of the name, as the check reads
         // them (and refuses them), never half taken off.
-        assert_eq!(resolve_font("'Meiryo\", Consolas", &[], "x"), "'Meiryo\"");
+        assert_eq!(resolve_font_by("'Meiryo\", Consolas", &[], "x", no_gdi), "'Meiryo\"");
+    }
+
+    /// What GDI does on a Japanese system: the list holds only メイリオ, and asking for
+    /// the family by either name enumerates it under メイリオ.
+    fn japanese_gdi(name: &str) -> Option<String> {
+        (name.eq_ignore_ascii_case("Meiryo") || name == "メイリオ").then(|| "メイリオ".to_string())
+    }
+
+    #[test]
+    fn a_family_listed_under_its_localized_name_is_found_by_its_english_name() {
+        let installed = vec!["Consolas".to_string(), "メイリオ".to_string()];
+        let resolve = |list| resolve_font_by(list, &installed, "x", japanese_gdi);
+        // The editor gets the name GDI listed the family under.
+        assert_eq!(resolve("Meiryo, Consolas"), "メイリオ");
+        assert_eq!(resolve("'Meiryo'"), "メイリオ");
+        // The list's order still decides: an earlier installed name wins, a later one
+        // is reached past a missing one.
+        assert_eq!(resolve("Consolas, Meiryo"), "Consolas");
+        assert_eq!(resolve("Nope, Meiryo, Consolas"), "メイリオ");
+        // The localized name works as it did.
+        assert_eq!(resolve("メイリオ, Consolas"), "メイリオ");
+        // A family GDI does not know by any name is still not installed.
+        assert_eq!(resolve("Nope"), "x");
     }
 }
