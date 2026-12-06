@@ -916,8 +916,9 @@ fn outline_items(entries: &[md_ops::OutlineEntry]) -> Vec<(MENU_ITEM_FLAGS, usiz
 /// Where the popup menu `what` opens: its `anchor` (the screen point next to what it
 /// belongs to). When that cannot be read the menu opens at the pointer — the user has just
 /// clicked or typed there, which is nearer than the screen's top-left corner a zeroed
-/// rectangle would give — and with neither it is not shown (`None`). Each failure is
-/// recorded: this runs once per user action, so `log::error` rather than `error_once`.
+/// rectangle would give — and with neither it is not shown (`None`), with a beep, the
+/// app's answer to a click it cannot act on. Each failure is recorded: this runs once per
+/// user action, so `log::error` rather than `error_once`.
 fn popup_origin(
     anchor: windows::core::Result<POINT>,
     cursor: impl FnOnce() -> windows::core::Result<POINT>,
@@ -928,7 +929,14 @@ fn popup_origin(
         Err(e) => e,
     };
     log::error("popup menu anchor", format!("{what}: {e}; opened at the pointer"));
-    cursor().inspect_err(|e| log::error("GetCursorPos", format!("{what}: {e}; menu not shown"))).ok()
+    match cursor() {
+        Ok(p) => Some(p),
+        Err(e) => {
+            log::error("GetCursorPos", format!("{what}: {e}; menu not shown"));
+            beep();
+            None
+        }
+    }
 }
 
 /// The pointer's position on screen.
@@ -1272,6 +1280,8 @@ impl App {
     /// after their colors or fonts changed.
     fn repaint_chrome(&self) {
         let ui = self.ui.get();
+        // Unrecorded: these only ask for a repaint, and fail only for a window that is gone,
+        // which has nothing left to paint.
         unsafe {
             let _ = DrawMenuBar(ui.hwnd);
             // Repaint the non-client area too: the menu bar is painted there.

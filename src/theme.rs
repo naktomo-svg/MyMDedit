@@ -316,7 +316,8 @@ pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF, what: &str) {
             crate::win::error_once("FillRect", what, windows::core::Error::from_thread());
         }
         // A brush not deleted is a GDI object leaked on every paint, until the process
-        // runs out of them; recorded once, under the same key as its creation.
+        // runs out of them. Like a brush that cannot be created, it is about the process,
+        // not the place filled: recorded once under the single key ("DeleteObject", "fill").
         if !DeleteObject(HGDIOBJ(brush.0)).as_bool() {
             crate::win::error_once("DeleteObject", "fill", "brush not deleted (GDI object leaked)");
         }
