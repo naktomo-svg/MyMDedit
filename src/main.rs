@@ -148,6 +148,37 @@ mod tests {
         assert_ne!(pe.dll_characteristics_ex & 0x01, 0, "CET shadow stack compatibility is off");
     }
 
+    /// The manifest actually embedded in this test binary (RT_MANIFEST #1), which build.rs
+    /// links with the same resources as the app.
+    fn embedded_manifest() -> String {
+        use windows::Win32::System::LibraryLoader::{FindResourceW, LoadResource, LockResource, SizeofResource};
+        use windows::Win32::UI::WindowsAndMessaging::RT_MANIFEST;
+        unsafe {
+            let res = FindResourceW(None, windows::core::w!("#1"), RT_MANIFEST);
+            assert!(!res.is_invalid(), "no manifest resource");
+            let data = LockResource(LoadResource(None, res).unwrap());
+            assert!(!data.is_null(), "manifest resource could not be locked");
+            let bytes = std::slice::from_raw_parts(data as *const u8, SizeofResource(None, res) as usize);
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+    }
+
+    /// The manifest embeds what res/app.manifest says now (a resource left over from an
+    /// earlier build would not), and declares the execution level itself: the manifest
+    /// comes from the .rc, not the linker, so the linker's default `asInvoker` is not
+    /// added, and without one a 32-bit build would run with UAC file virtualization.
+    #[test]
+    fn the_embedded_manifest_runs_as_the_invoking_user() {
+        let manifest = embedded_manifest();
+        assert_eq!(manifest, include_str!("../res/app.manifest"), "the embedded manifest is stale");
+        let level = manifest
+            .split_once("<requestedExecutionLevel")
+            .and_then(|(_, rest)| rest.split_once("/>"))
+            .map(|(attrs, _)| attrs)
+            .expect("no requestedExecutionLevel");
+        assert!(level.contains(r#"level="asInvoker""#) && level.contains(r#"uiAccess="false""#), "{level}");
+    }
+
     /// `fuzz/` is its own workspace with its own Cargo.lock, so nothing but this test
     /// stops it from fuzzing a different comrak (or serde_json) than the app ships.
     #[test]
