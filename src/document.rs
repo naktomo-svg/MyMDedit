@@ -14,7 +14,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_TYPE_DISK, GetFileType, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
@@ -458,9 +460,8 @@ pub fn read(path: &Path) -> Result<OpenedDocument, ReadError> {
 ///
 /// Returns the stamp of the version written, for the external-change check to compare the
 /// disk with, or `None` (logged) when it could not be taken — the caller must then let
-/// the user know that check is off. Taken from the temp file before the swap, as part of
-/// writing it: stamping `path` afterwards would take a write that lands in between for
-/// ours, and the next save would overwrite it without asking.
+/// the user know that check is off. Taken as part of writing (`stamp_after_swap`), so a
+/// write by another program that lands right after the swap is not taken for ours.
 pub fn save_atomic(path: &Path, content: &str, format: &DocumentFormat) -> io::Result<Option<FileStamp>> {
     save_atomic_with(path, content, format, &SYSTEM_FILE_OPS)
 }
@@ -489,29 +490,36 @@ fn save_atomic_with(
     // for "no", the save would fail on the existing file with a misleading error. Stop
     // here, before anything is created.
     let existed = (ops.exists)(&full)?;
+    // Set once the temp file is complete: a failure before that (disk full while writing)
+    // left the target untouched, and the temp file holds nothing worth keeping.
+    let mut swapping = false;
     let result = (|| -> io::Result<Option<FileStamp>> {
         {
             let mut file = fs::File::create_new(&temp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        // Nobody else knows the temp file's name, so this is the version we wrote. The
-        // swap keeps its last-write time and size (ReplaceFile and MoveFileEx alike;
-        // `a_save_returns_the_stamp_of_what_it_wrote`).
+        // Nobody else knows the temp file's name, so this is the version we wrote.
         let written = stamp(&temp).inspect_err(|e| log::error("save_atomic stamp", e)).ok();
+        swapping = true;
         if existed {
             swap_into_place(&full, &temp, &backup, ops)?
         } else {
             (ops.rename)(&temp, &full, false)?
         }
-        Ok(written)
+        Ok(stamp_after_swap(&full, &bytes, written))
     })();
 
     match &result {
         // The target was there before and is gone now (or cannot be told to be there): the
         // temp file may be the only copy of the document on disk, so it must survive —
         // unless it is known to be gone — and the user must learn where it is.
-        Err(e) if existed && !matches!((ops.exists)(&full), Ok(true)) && !matches!((ops.exists)(&temp), Ok(false)) => {
+        Err(e)
+            if swapping
+                && existed
+                && !matches!((ops.exists)(&full), Ok(true))
+                && !matches!((ops.exists)(&temp), Ok(false)) =>
+        {
             return Err(io::Error::new(
                 e.kind(),
                 format!("{e}（保存しようとした内容は {} に残しています）", temp.display()),
@@ -522,6 +530,36 @@ fn save_atomic_with(
         _ => remove_if_exists(&temp),
     }
     result
+}
+
+/// The stamp to record for the version just swapped in at `full`, `written` being the temp
+/// file's just before the swap.
+///
+/// Usually the two match and that is the end of it: nothing touched the file in between.
+/// They do not when ReplaceFile copied the original's alternate streams onto it (the
+/// Zone.Identifier a browser gives a download), which moves its last-write time on — and
+/// recording `written` then made every save end in a false 上書きしますか / 読み込み直しますか.
+/// Nor do they when another program wrote the file in between; recording the disk's stamp
+/// then would take its version for ours, and the next save would overwrite it unasked.
+/// Reading the file back tells the two apart (only in this case, so an ordinary save never
+/// pays for it): our bytes, still at the same stamp, are ours.
+///
+/// `None` (logged) when that cannot be settled; the caller tells the user the check is off.
+fn stamp_after_swap(full: &Path, bytes: &[u8], written: Option<FileStamp>) -> Option<FileStamp> {
+    let now = stamp(full).inspect_err(|e| log::error("save_atomic stamp after the swap", e)).ok()?;
+    if written == Some(now) {
+        return Some(now);
+    }
+    match read_at_most(full, bytes.len() as u64) {
+        Ok(on_disk) if on_disk == bytes && stamp(full).is_ok_and(|again| again == now) => Some(now),
+        // Someone else's version: record ours, so the difference shows.
+        Ok(_) => written,
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => written,
+        Err(e) => {
+            log::error("save_atomic read back", &e);
+            None
+        }
+    }
 }
 
 /// The longest a single path component may be (NTFS, FAT32, exFAT), in UTF-16 units.
@@ -590,14 +628,23 @@ fn swap_into_place(full: &Path, temp: &Path, backup: &Path, ops: &FileOps) -> io
         let (full_there, backup_there) = ((ops.exists)(full), (ops.exists)(backup));
         if !matches!(full_there, Ok(true)) && !matches!(backup_there, Ok(false)) {
             let sure = full_there.is_ok() && backup_there.is_ok();
-            (ops.rename)(backup, full, false).map_err(|restore| {
-                let note = if sure {
-                    "に退避されています"
-                } else {
-                    "に退避されている可能性があります"
-                };
-                io::Error::new(restore.kind(), format!("{e}（元のファイルは {}{note}）", backup.display()))
-            })?;
+            match (ops.rename)(backup, full, false) {
+                Ok(()) => {}
+                // Only a try: "no such file" (no backup) or "already exists" (the target is
+                // there) settles what could not be looked at — nothing was moved aside.
+                Err(restore) if !sure && nothing_was_moved_aside(&restore) => {}
+                Err(restore) => {
+                    let note = if sure {
+                        "に退避されています"
+                    } else {
+                        "に退避されている可能性があります"
+                    };
+                    return Err(io::Error::new(
+                        restore.kind(),
+                        format!("{e}（元のファイルは {}{note}）", backup.display()),
+                    ));
+                }
+            }
         }
         // Not every file system supports ReplaceFile (notably some network shares).
         // MoveFileEx with REPLACE_EXISTING is still an atomic swap; it just doesn't
@@ -607,6 +654,12 @@ fn swap_into_place(full: &Path, temp: &Path, backup: &Path, ops: &FileOps) -> io
     // The original's content has been superseded by a successful swap.
     remove_if_exists(backup);
     Ok(())
+}
+
+/// Whether a failed restore (backup → target, no overwrite) shows there was nothing to
+/// restore: ERROR_FILE_NOT_FOUND (no backup) or ERROR_ALREADY_EXISTS (the target is there).
+fn nothing_was_moved_aside(e: &io::Error) -> bool {
+    e.raw_os_error().is_some_and(|code| matches!(WIN32_ERROR(code as u32), ERROR_FILE_NOT_FOUND | ERROR_ALREADY_EXISTS))
 }
 
 /// Removes `path` if it is there. Asked of the removal itself rather than of
@@ -938,6 +991,60 @@ pub(crate) mod tests {
         let moved = save_atomic_with(&path, "three", &DocumentFormat::default(), &ops).unwrap().expect("a stamp");
         assert_eq!(check_disk(&path, moved), DiskChange::Unchanged);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B2-2: a downloaded file carries a Zone.Identifier stream. ReplaceFile copies the
+    /// original's streams onto the replacement, which moves its last-write time on: a
+    /// stamp taken before the swap no longer matches, and every save was then followed by
+    /// a false 上書きしますか / 読み込み直しますか.
+    #[test]
+    fn a_file_with_an_alternate_stream_matches_its_stamp_after_a_save() {
+        let dir = temp_dir();
+        let path = dir.join("a.md");
+        fs::write(&path, "original").unwrap();
+        fs::write(dir.join("a.md:Zone.Identifier"), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        // The copy must land on a later clock tick than the temp file's own write, as it
+        // does whenever the disk is slower than a test's temp folder.
+        let ops = FileOps { replace: replace_after_a_while, rename: move_file, exists: Path::try_exists };
+        let ours = save_atomic_with(&path, "new", &DocumentFormat::default(), &ops).unwrap().expect("a stamp");
+        assert!(
+            fs::read_to_string(dir.join("a.md:Zone.Identifier")).is_ok(),
+            "the stream did not come along, so this tests nothing"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(check_disk(&path, ours), DiskChange::Unchanged);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn replace_after_a_while(target: &Path, replacement: &Path, backup: &Path) -> io::Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        replace_file(target, replacement, backup)
+    }
+
+    /// A restore rename that refuses with "already exists" (the target is there after all).
+    fn rename_backup_already_exists(from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
+        if from.extension().is_some_and(|e| e == "bak") {
+            return Err(io::Error::from_raw_os_error(183));
+        }
+        move_file(from, to, overwrite)
+    }
+
+    /// B3-5: when nothing could be looked at, the restore is only a try. Its failing with
+    /// "no such file" (there is no backup) or "already exists" (the target is there) says
+    /// the original was never moved aside: the fallback swap goes ahead, and no backup that
+    /// does not exist is pointed to.
+    #[test]
+    fn a_restore_that_finds_nothing_moved_aside_goes_on_to_the_fallback() {
+        for rename in [move_file as fn(&Path, &Path, bool) -> io::Result<()>, rename_backup_already_exists] {
+            let dir = temp_dir();
+            let (full, temp, backup) = (dir.join("a.md"), dir.join("a.md.1.tmp"), dir.join("a.md.1.bak"));
+            fs::write(&full, "original").unwrap();
+            fs::write(&temp, "new").unwrap();
+            let ops = FileOps { replace: replace_unsupported, rename, exists: unknown };
+            swap_into_place(&full, &temp, &backup, &ops).unwrap();
+            assert_eq!(fs::read_to_string(&full).unwrap(), "new");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// B2-2: another program writing between the swap and the stamp must not have its
