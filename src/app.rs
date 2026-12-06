@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -116,6 +117,52 @@ fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Resul
         .spawn(f)
         .map(|_| ())
         .inspect_err(|e| log::error(&format!("spawn {name}"), e))
+}
+
+/// A worker's body: `work`'s result is sent through `tx`, then `doorbell` rings. A result
+/// is sent however the body ends — should `work` panic, `fallback()` (the panic hook has
+/// already recorded what and where; `context` says whose worker it was) — because the
+/// result is the only thing that tells the UI thread the worker is done (the disk check's
+/// `running`, the folder probe's `probing`): without one it would wait for good, and
+/// nobody would know. Sending is `Delivery`'s drop, so no early exit or panic can skip it.
+fn deliver<T>(
+    context: &str,
+    tx: &Sender<T>,
+    fallback: impl FnOnce() -> T,
+    work: impl FnOnce() -> T,
+    doorbell: impl FnOnce(),
+) {
+    let mut delivery = Delivery { context, tx, result: None, fallback: Some(fallback), doorbell: Some(doorbell) };
+    delivery.result = Some(work());
+}
+
+/// Sends a worker's result when dropped (see `deliver`).
+struct Delivery<'a, T, G: FnOnce() -> T, F: FnOnce()> {
+    context: &'a str,
+    tx: &'a Sender<T>,
+    /// `None` until the work has answered: dropped without one, it panicked.
+    result: Option<T>,
+    fallback: Option<G>,
+    doorbell: Option<F>,
+}
+
+impl<T, G: FnOnce() -> T, F: FnOnce()> Drop for Delivery<'_, T, G, F> {
+    fn drop(&mut self) {
+        let result = match self.result.take() {
+            Some(result) => Some(result),
+            None => {
+                log::error(self.context, "the worker ended without a result; sending the fallback");
+                self.fallback.take().map(|fallback| fallback())
+            }
+        };
+        let Some(result) = result else { return };
+        if self.tx.send(result).is_err() {
+            return; // The app is gone.
+        }
+        if let Some(doorbell) = self.doorbell.take() {
+            doorbell();
+        }
+    }
 }
 
 const ZOOM_STEP: i32 = 10;

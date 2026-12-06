@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::doc_state::DiskAction;
-use super::{App, spawn_worker};
+use super::{App, deliver, spawn_worker};
 use crate::dialogs;
 use crate::document::{self, DiskChange, FileStamp};
 use crate::log;
@@ -55,11 +55,9 @@ impl DiskCheckState {
 }
 
 /// The worker's body: `check` the file, send the verdict through `tx`, then ring
-/// `doorbell`. A verdict is sent however the body ends — on a panic anywhere in it,
-/// "unchanged", as for a file that could not be looked at (`check_disk`) — because the
-/// result is the only thing that clears `running`: without one, no check would ever run
-/// again, and nobody would know. Sending is `Delivery`'s drop, so no early exit or panic
-/// can skip it.
+/// `doorbell`. A verdict is sent however the body ends (`deliver`) — on a panic anywhere
+/// in it, "unchanged", as for a file that could not be looked at (`check_disk`) — because
+/// the result is the only thing that clears `running`.
 fn run_check(
     path: PathBuf,
     recorded: FileStamp,
@@ -67,34 +65,17 @@ fn run_check(
     check: impl FnOnce(&Path, FileStamp) -> DiskChange,
     doorbell: impl FnOnce(),
 ) {
-    let mut delivery = Delivery { tx, path: path.clone(), recorded, change: None, doorbell: Some(doorbell) };
-    delivery.change = Some(check(&path, recorded));
-}
-
-/// Sends a check's verdict when dropped (see `run_check`).
-struct Delivery<'a, F: FnOnce()> {
-    tx: &'a Sender<CheckResult>,
-    path: PathBuf,
-    recorded: FileStamp,
-    /// `None` until the check has answered: dropped without one, it panicked.
-    change: Option<DiskChange>,
-    doorbell: Option<F>,
-}
-
-impl<F: FnOnce()> Drop for Delivery<'_, F> {
-    fn drop(&mut self) {
-        let change = self.change.take().unwrap_or_else(|| {
-            // The panic hook has already recorded what and where.
-            log::error("DiskCheck", "the check ended without a verdict; taken as unchanged");
-            DiskChange::Unchanged
-        });
-        if self.tx.send((std::mem::take(&mut self.path), self.recorded, change)).is_err() {
-            return; // The app is gone.
-        }
-        if let Some(doorbell) = self.doorbell.take() {
-            doorbell();
-        }
-    }
+    let checked = path.clone();
+    deliver(
+        "DiskCheck",
+        tx,
+        move || (checked, recorded, DiskChange::Unchanged),
+        move || {
+            let change = check(&path, recorded);
+            (path, recorded, change)
+        },
+        doorbell,
+    );
 }
 
 impl App {

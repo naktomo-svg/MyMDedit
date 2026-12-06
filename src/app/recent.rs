@@ -16,7 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
-use super::{App, ID_EXIT, ID_RECENT_BASE, ID_RECENT_END, ID_RECENT_SEPARATOR, ModalScope, beep, spawn_worker};
+use super::{
+    App, ID_EXIT, ID_RECENT_BASE, ID_RECENT_END, ID_RECENT_SEPARATOR, ModalScope, beep, deliver, spawn_worker,
+};
 use crate::dialogs;
 use crate::document;
 use crate::log;
@@ -41,6 +43,32 @@ fn probe_folder(folder: &Path) -> Result<(), ProbeFailure> {
     std::fs::read_dir(folder)
         .and_then(|mut it| it.next().transpose().map(|_| ()))
         .map_err(|error| ProbeFailure { gone: document::is_gone(&error, folder), error })
+}
+
+/// The probe worker's body: `probe` the folder, send the result through `tx`, then ring
+/// `doorbell`. A result is sent however the body ends (`deliver`) — on a panic anywhere in
+/// it, a failure that is not "gone", so the entry stays — because the result is the only
+/// thing that ends `probing`: without one, every later click on that folder only beeps.
+fn run_probe(
+    folder: String,
+    tx: &Sender<ProbeResult>,
+    probe: impl FnOnce(&Path) -> Result<(), ProbeFailure>,
+    doorbell: impl FnOnce(),
+) {
+    let probed = folder.clone();
+    deliver(
+        "FolderProbe",
+        tx,
+        move || {
+            let error = std::io::Error::other("the folder probe ended without a result");
+            (probed, Err(ProbeFailure { error, gone: false }))
+        },
+        move || {
+            let result = probe(Path::new(&folder));
+            (folder, result)
+        },
+        doorbell,
+    );
 }
 
 /// The background folder probe.
@@ -169,16 +197,12 @@ impl App {
         let tx = self.recent.tx.clone();
         let shown = folder.clone();
         let spawned = spawn_worker("FolderProbe", move || {
-            let result = probe_folder(Path::new(&folder));
-            if tx.send((folder, result)).is_err() {
-                return; // The app is gone.
-            }
-            unsafe {
+            run_probe(folder, &tx, probe_folder, || unsafe {
                 if let Err(e) = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_FOLDER_PROBED, WPARAM(0), LPARAM(0)) {
                     // The result waits in the channel; the next click on a recent folder collects it.
                     log::error("open_from_recent PostMessage", &e);
                 }
-            }
+            });
         });
         if let Err(e) = spawned {
             *self.recent.probing.borrow_mut() = None;
@@ -270,6 +294,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe that panics still delivers a result for its folder and rings the doorbell:
+    /// without one, `probing` stays set and every later click on that folder only beeps.
+    #[test]
+    fn a_probe_that_panics_still_reports() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rang = std::cell::Cell::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_probe("C:\\notes".into(), &tx, |_| panic!("the probe panicked"), || rang.set(true));
+        }));
+        assert!(outcome.is_err());
+        let (folder, result) = rx.try_recv().expect("a result");
+        assert_eq!(folder, "C:\\notes");
+        // Not "gone": the entry stays, as for any failure that may well pass.
+        assert!(result.is_err_and(|f| !f.gone));
+        assert!(rang.get());
+    }
+
+    #[test]
+    fn a_probe_reports_its_result() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rang = std::cell::Cell::new(false);
+        run_probe("C:\\notes".into(), &tx, |_| Ok(()), || rang.set(true));
+        let (folder, result) = rx.try_recv().expect("a result");
+        assert_eq!(folder, "C:\\notes");
+        assert!(result.is_ok());
+        assert!(rang.get());
+    }
 
     #[test]
     fn a_folder_that_lists_passes_the_probe() {
