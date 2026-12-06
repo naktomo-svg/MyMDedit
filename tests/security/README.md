@@ -10,7 +10,7 @@ TCP 接続として観測する。
 
 ```powershell
 cargo build
-.\tests\security\tools\run-all.ps1            # 全ペイロード（約 5 分）
+.\tests\security\tools\run-all.ps1            # 全ペイロード（約 6 分）
 .\tests\security\tools\run-all.ps1 -Only unc-leak,nav-click
 ```
 
@@ -18,6 +18,20 @@ cargo build
 触れない）、クリックしてから、netlog・リスナー・TCP 表・stderr・ダウンロードフォルダ・プロファイルを照合して
 PASS/FAIL を出す。陽性対照（https の画像）が観測できないときは「observation broken」として FAIL にする。
 マウスでクリックできない（画面のロック中など）ときは UIA Invoke でクリックし、結果にそう書き添える。
+
+クリックは 1 つずつ、ページに届いたことと止められたことを確かめる。届いたことは、クリックの前に
+フォーカスのなかったリンクが、クリックの後にキーボードフォーカスを持つこと（UIA の `HasKeyboardFocus`）で見る。
+止められたことは、そのリンクに対応する記録（`PreviewNavigationBlocked: blocked navigation to <URI>`、
+`PreviewDownloadBlocked`、`PreviewCopyIgnored`、`PreviewNewWindowBlocked: … <URI>`）が、そのクリックの後の
+stderr に 1 行あることで見る。同じ文言の記録が出るリンク（コピーのリンク 2 つなど）は、それぞれ別の行が要る
+（1 つ欠けたときに「記録がない」と名前が出るのは、後にクリックしたほうのリンク）。
+`file:` へのリンク（`\\host\…` も `file://host/…` になる）と `data:` へのリンクは、Chromium がレンダラーの中で
+拒否し、WebView2 のイベントにならないので記録はない。フォーカスだけを確かめる。これが止められずに遷移した
+ときは、ページが入れ替わってこのリンクか後のリンクのフォーカスの確認が落ち、読み込みに失敗すれば
+`PreviewNavigationCompleted` でも落ちる（ガードに届いて止められたなら、記録が 1 行増えるだけで合格のまま）。
+TCP 表を見るのは `unc-leak` だけで、`nav-click` では見ていない。
+解決できない href（`\host\…` のような相対パス）は `about:blank#blocked` への遷移になり、ガードが記録する。
+どのペイロードでも `PreviewNavigationCompleted` が stderr に出たら FAIL にする（ガードが取り消した遷移は記録しない）。
 
 | ファイル | 操作 | 期待する結果 |
 |---|---|---|

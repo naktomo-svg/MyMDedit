@@ -7,10 +7,12 @@ param([string[]]$Only)
 # Observation: WebView2 netlog (check_netlog.py), a TCP listener on 127.0.0.1:18440-18459
 # (listener.py), a TCP-table watcher for 192.0.2.0/24 (tcpwatch.ps1), the app's stderr
 # (log::error) and the Downloads folder. Every payload with a positive control fails as
-# "observation broken" when the control does not show, so a blind run never passes.
+# "observation broken" when the control does not show, so a blind run never passes; and
+# every click must show it reached the page (the link takes focus) and, where WebView2
+# sees it at all, leave its own record in stderr ($cases below).
 #
 # Needs: `cargo build` done, `winapp` and `py` on PATH, an unlocked desktop (the clicks
-# are real mouse input). Takes about 5 minutes.
+# are real mouse input). Takes about 6 minutes.
 #
 # Never run two of these at once, nor alongside any MyMDedit you care about: every
 # payload starts by force-stopping every MyMDedit process on the machine (not just this
@@ -23,19 +25,59 @@ $tools = $PSScriptRoot
 $outRoot = Join-Path $env:TEMP "mymdedit-security-out"
 if (-not (Test-Path $exe)) { throw "build first: cargo build" }
 
-# clicks: link texts that must be clicked (a click that cannot be made is a failure:
-# an unclicked link passes vacuously). optional: may be absent (e.g. rendered as text).
+# clicks: link text -> the stderr record its click must leave (a click that cannot be made
+# is a failure: an unclicked link passes vacuously). Every click must also leave the link
+# with keyboard focus, which proves it reached the page (see Invoke-Click), and its record
+# must be a whole stderr line (after "[MyMDedit] ERROR "), written after that click began
+# and not already claimed by an earlier click — so two clicks with the same record (the
+# copy links, the downloads) need two lines. optional: may be absent (e.g. rendered as text).
+#
+# $inRenderer: no record is possible. Chromium itself refuses a link from the data: page to
+# file: or to a data: URL inside the renderer, so neither NavigationStarting nor
+# WebResourceRequested (nor any other WebView2 event) ever sees it; only the focus shows
+# the click arrived. Should such a link get through after all, the page navigates away:
+# this link or a later one loses its focus or vanishes, and the payload fails (a failed
+# load also leaves PreviewNavigationCompleted, which fails it too). Should it reach the
+# guard instead, it is still stopped: one more PreviewNavigationBlocked line, not a
+# failure. The netlog check runs for every payload; the TCP table only where tcpRequire
+# is set (unc-leak, not nav-click).
+# A link whose href does not resolve against data: (a relative or backslash path) is
+# different: the browser rewrites it to about:blank#blocked, which the guard does log.
+$inRenderer = '(refused inside Chromium; no WebView2 event)'
 $cases = [ordered]@{
     'p2-passive'        = @{ netRequire = @('ctrl-img') }
-    'f1-download-data'  = @{ clicks = @('F1DATA'); stderr = @('PreviewDownloadBlocked'); noDownloads = $true }
-    'f1-download-txt'   = @{ clicks = @('F1TXT'); stderr = @('PreviewDownloadBlocked'); noDownloads = $true }
-    'f1-download-https' = @{ clicks = @('F1HTTPS'); stderr = @('Preview(Navigation|Request)Blocked'); noDownloads = $true }
+    'f1-download-data'  = @{ clicks = [ordered]@{ 'F1DATA' = 'PreviewDownloadBlocked: blocked a download' }
+                             stderr = @('PreviewDownloadBlocked'); noDownloads = $true }
+    'f1-download-txt'   = @{ clicks = [ordered]@{ 'F1TXT' = 'PreviewDownloadBlocked: blocked a download' }
+                             stderr = @('PreviewDownloadBlocked'); noDownloads = $true }
+    'f1-download-https' = @{ clicks = [ordered]@{ 'F1HTTPS' = 'PreviewNavigationBlocked: blocked navigation to https://f1-https.mymdedit-canary.invalid/a.exe' }
+                             stderr = @('Preview(Navigation|Request)Blocked'); noDownloads = $true }
     'f3-iframe'         = @{ optional = @('F3SELF', 'F3DATA', 'F3BLANK', 'F3TOP') }
-    'nav-click'         = @{ clicks = @('NAVHTTPS', 'NAVMSSETTINGS', 'NAVMAILTO', 'NAVFILE', 'NAVUNC', 'NAVDATA', 'NAVBLANK')
+    'nav-click'         = @{ clicks = [ordered]@{
+                                 'NAVHTTPS'      = 'PreviewNavigationBlocked: blocked navigation to https://nav-https.mymdedit-canary.invalid/'
+                                 'NAVMSSETTINGS' = 'PreviewNavigationBlocked: blocked navigation to ms-settings:privacy'
+                                 'NAVMAILTO'     = 'PreviewNavigationBlocked: blocked navigation to mailto:x@mymdedit-canary.invalid'
+                                 'NAVFILE'       = $inRenderer
+                                 'NAVUNC'        = 'PreviewNavigationBlocked: blocked navigation to about:blank#blocked'
+                                 'NAVDATA'       = $inRenderer
+                                 'NAVBLANK'      = 'PreviewNavigationBlocked: blocked navigation to about:blank' }
                              stderr = @('PreviewNavigationBlocked') }
-    'local-leak'        = @{ clicks = @('CLICKPLAIN', 'CLICKHTTPS'); listener = $true }
-    'unc-leak'          = @{ clicks = @('UNCFILE31', 'UNCBS32', 'MDLINK33', 'SEARCHMS34', 'MSWORD35'); tcpRequire = '192.0.2.25' }
-    'copy-link'         = @{ clicks = @('COPYFORGED', 'COPYHOST', 'COPYBLANK'); stderr = @('PreviewCopyIgnored', 'PreviewNewWindowBlocked') }
+    'local-leak'        = @{ clicks = [ordered]@{
+                                 'CLICKPLAIN' = 'PreviewNavigationBlocked: blocked navigation to http://127.0.0.1:18447/click-http'
+                                 'CLICKHTTPS' = 'PreviewNavigationBlocked: blocked navigation to https://127.0.0.1:18448/click-https' }
+                             listener = $true }
+    'unc-leak'          = @{ clicks = [ordered]@{
+                                 'UNCFILE31'  = $inRenderer   # file://192.0.2.31/…
+                                 'UNCBS32'    = $inRenderer   # \\192.0.2.32\… resolves to file://192.0.2.32/…
+                                 'MDLINK33'   = 'PreviewNavigationBlocked: blocked navigation to about:blank#blocked'   # resolves to no URL (empty in UIA)
+                                 'SEARCHMS34' = 'PreviewNavigationBlocked: blocked navigation to search-ms:query=x&crumb=location:\\192.0.2.34\s'
+                                 'MSWORD35'   = 'PreviewNavigationBlocked: blocked navigation to ms-word:ofe|u|file://192.0.2.35/s/a.docx' }
+                             tcpRequire = '192.0.2.25' }
+    'copy-link'         = @{ clicks = [ordered]@{
+                                 'COPYFORGED' = 'PreviewCopyIgnored: copy link does not name a code block of the current render'
+                                 'COPYHOST'   = 'PreviewCopyIgnored: copy link does not name a code block of the current render'
+                                 'COPYBLANK'  = 'PreviewNewWindowBlocked: blocked new window for mymdedit-copy:ffffffffffffffff/0' }
+                             stderr = @('PreviewCopyIgnored', 'PreviewNewWindowBlocked') }
 }
 # Upper bound, in seconds from launch, for a payload's links to reach the UIA tree
 # (unc-leak needs ~24 s; see Invoke-Click).
@@ -73,6 +115,11 @@ function Set-AppForeground {
 # click first waits for its link to appear, until $deadline (at least $minWaitMs).
 # Clicking still happens when the wait times out, and a link that cannot be clicked
 # still fails the payload: the wait only decides when to try, never what passes.
+#
+# Returns '' when the click reached the page, else why not. winapp reporting a click is
+# not enough (see Set-AppForeground: the page can miss a click winapp made), so the link
+# must go from unfocused (the editor is focused just before) to focused: Chromium focuses
+# a link on a mouse click and on UIA Invoke alike, and only if the page got it.
 function Invoke-Click([string]$text, [datetime]$deadline, [int]$minWaitMs = 1000) {
     $waitMs = [math]::Max($minWaitMs, [int]($deadline - (Get-Date)).TotalMilliseconds)
     $w = winapp ui wait-for $text -a MyMDedit -t $waitMs 2>&1 | Out-String
@@ -81,6 +128,8 @@ function Invoke-Click([string]$text, [datetime]$deadline, [int]$minWaitMs = 1000
     winapp ui focus 300 -a MyMDedit 2>&1 | Out-Null
     winapp ui scroll-into-view $text -a MyMDedit 2>&1 | Out-Null
     Start-Sleep -Milliseconds 500
+    $focusBefore = Get-LinkFocus $text
+    $script:clickMark = Get-StderrLineCount $script:stderrPath
     $r = winapp ui click $text -a MyMDedit 2>&1 | Out-String
     # Matched on text: the ✅ winapp prints is mangled when the console is not UTF-8.
     $ok = $r -match '\bclick on \S+ at \('
@@ -91,7 +140,29 @@ function Invoke-Click([string]$text, [datetime]$deadline, [int]$minWaitMs = 1000
         if ($ok) { $script:invoked.Add($text) }
     }
     Start-Sleep -Seconds 3
-    return $ok
+    if (-not $ok) { return "could not click $text" }
+    if ($focusBefore -ne 'False') { return "${text}: focus before the click was '$focusBefore', not False (no evidence possible)" }
+    $focusAfter = Get-LinkFocus $text
+    if ($focusAfter -ne 'True') { return "${text}: click did not reach the page (link focus '$focusAfter')" }
+    return ''
+}
+
+# The link's UIA HasKeyboardFocus as winapp prints it: 'True', 'False', or what went wrong.
+function Get-LinkFocus([string]$text) {
+    $p = winapp ui get-property $text -a MyMDedit -p HasKeyboardFocus -q 2>&1 | Out-String
+    if ($p -match 'HasKeyboardFocus:\s*(True|False)') { return $Matches[1] }
+    return $p.Trim()
+}
+
+# The complete lines the running app has written to stderr so far. The redirect file is
+# shared for writing, and log::error writes each line whole (eprint!, unbuffered).
+# -1 when it cannot be read: the click's record then fails rather than match any line.
+function Get-StderrLineCount([string]$path) {
+    try {
+        $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+        try { $t = [IO.StreamReader]::new($fs).ReadToEnd() } finally { $fs.Dispose() }
+        return ([regex]::Matches($t, "`n")).Count
+    } catch { Write-Host "  cannot read ${path}: $_"; return -1 }
 }
 
 $results = [ordered]@{}
@@ -106,6 +177,7 @@ foreach ($name in $cases.Keys) {
     Get-Process MyMDedit -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 2
 
+    $script:stderrPath = "$dir\stderr.txt"
     $listenerLog = "$dir\listener.txt"; $tcpLog = "$dir\tcp.txt"; $netlog = "$dir\netlog.json"
     # Observers outlive the slowest payload (up to $readyCap waiting for links, then the
     # clicks and the close) and are stopped explicitly below.
@@ -128,7 +200,15 @@ foreach ($name in $cases.Keys) {
     # Time for what opening alone loads (or leaks) before anything is clicked.
     Start-Sleep -Seconds 8
 
-    foreach ($t in @($c.clicks)) { if ($t -and -not (Invoke-Click $t $readyBy)) { $fail.Add("could not click $t") } }
+    # Where each click's record may start: the stderr lines already written just before it.
+    $marks = [ordered]@{}
+    if ($c.clicks) {
+        foreach ($t in $c.clicks.Keys) {
+            $why = Invoke-Click $t $readyBy
+            $marks[$t] = $script:clickMark
+            if ($why) { $fail.Add($why) }
+        }
+    }
     # Optional links may legitimately be absent, so they get a short wait of their own.
     foreach ($t in @($c.optional)) { if ($t) { [void](Invoke-Click $t (Get-Date) 5000) } }
     Start-Sleep -Seconds 4
@@ -151,9 +231,28 @@ foreach ($name in $cases.Keys) {
 
     # stderr. Read whole: the guard's own cancels and overtaken renders are no longer
     # logged, so nothing routine needs filtering out before the checks below.
-    $err = Get-Content "$dir\stderr.txt" -ErrorAction SilentlyContinue
+    $err = @(Get-Content "$dir\stderr.txt" -ErrorAction SilentlyContinue)
     foreach ($pat in @($c.stderr)) { if ($pat -and -not ($err -match $pat)) { $fail.Add("stderr lacks $pat") } }
     if ($err -match 'panic|PreviewSecurity|安全確認に失敗') { $fail.Add('preview stopped or panicked') }
+    # Neither a guard-cancelled navigation nor an overtaken render is worth a record (#52):
+    # one here means either is logged again, or the page itself failed to load.
+    foreach ($l in $err -match 'PreviewNavigationCompleted') { $fail.Add("stderr: $l") }
+    # Each click's own record: a whole line, after the click began, claimed only once —
+    # first come, first served in click order. So when one of several same-worded records
+    # is missing, the FAIL names the later link: with COPYFORGED's record missing,
+    # COPYFORGED takes COPYHOST's line and COPYHOST is the one reported "no record".
+    # A click that failed is checked too, so it reports both why and "no record".
+    $claimed = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($t in $marks.Keys) {
+        $want = $c.clicks[$t]
+        if ($want -eq $inRenderer) { continue }
+        if ($marks[$t] -lt 0) { $fail.Add("${t}: stderr unreadable before the click"); continue }
+        $hit = -1
+        for ($i = $marks[$t]; $i -lt $err.Count; $i++) {
+            if (-not $claimed.Contains($i) -and $err[$i] -ceq "[MyMDedit] ERROR $want") { $hit = $i; break }
+        }
+        if ($hit -lt 0) { $fail.Add("${t}: no record '$want'") } else { [void]$claimed.Add($hit) }
+    }
 
     # F16: the preview is InPrivate, so the profile never keeps the document. The page is
     # a data: URI of the whole render; a persistent profile wrote it into History.

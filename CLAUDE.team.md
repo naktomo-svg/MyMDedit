@@ -14,7 +14,7 @@
 
 条件と最低限のコマンドは、AGENTS.md の「Development workflow」節にある Security re-audit triggers に従います。
 - 条件: `webview2-com` や `comrak` の更新、`preview.rs` のハンドラや設定の変更、内容やパスがアプリに入る新しい経路、WebView2 Runtime の大きな更新。
-- 実行するもの: `run-all.ps1`(debug ビルド、約5分。`run_in_background` で回してよい)、`cargo deny check`、変更したモジュールに対応する fuzz ターゲット。
+- 実行するもの: `run-all.ps1`(debug ビルド、約6分。`run_in_background` で回してよい)、`cargo deny check`、変更したモジュールに対応する fuzz ターゲット。
 - 結果はコミットメッセージか PR の説明に残します。
 
 ## このリポジトリの固有の規則(実装役と検証役の両方が従う)
