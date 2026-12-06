@@ -119,12 +119,15 @@ pub fn is_valid_font_family(s: &str) -> bool {
     !names.is_empty()
         && s.encode_utf16().count() <= limits::MAX_FONT_FAMILY_LEN
         && !s.contains(char::is_control)
-        && names.iter().all(|n| is_valid_font_name(unquoted(n)))
+        && names.iter().all(|n| is_valid_font_name(unquoted_font_name(n).unwrap_or(n)))
 }
 
-/// `name` without one pair of matching quotes around the whole of it, if it has them.
-fn unquoted(name: &str) -> &str {
-    ['"', '\''].into_iter().find_map(|q| name.strip_prefix(q).and_then(|n| n.strip_suffix(q))).unwrap_or(name)
+/// What is inside one pair of matching quotes (`"…"` or `'…'`) around the whole of a font
+/// name, or `None` when it is not wrapped so. The one place this rule lives: the check
+/// above and the preview's CSS (`render::format_css_font_family`) both read names by it,
+/// so a name the settings accept is the name the preview asks for.
+pub fn unquoted_font_name(name: &str) -> Option<&str> {
+    ['"', '\''].into_iter().find_map(|q| name.strip_prefix(q).and_then(|n| n.strip_suffix(q)))
 }
 
 /// One font name, its quotes already taken off.
@@ -594,26 +597,22 @@ fn backup_order(name: &str) -> Option<(u64, u32)> {
     Some((secs.parse().ok()?, n.parse().ok()?))
 }
 
-/// A backup beside `path` with the same contents as `source`, if there is one. Errors
-/// only cost a duplicate backup, so they are logged and skipped.
+/// A backup beside `path` with the same contents as `source`, if there is one. What
+/// counts as a backup is what `backups_in` (and so pruning) counts: a file the user named
+/// alike is never reported as one. Errors only cost a duplicate backup, so they are
+/// logged and skipped.
 fn existing_backup(path: &Path, source: &mut std::fs::File, len: u64) -> Option<PathBuf> {
     use std::io::Seek;
-    let entries = std::fs::read_dir(path.parent()?).inspect_err(|e| log::error("settings backup scan", e)).ok()?;
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(BACKUP_PREFIX) || !name.ends_with(".json") {
-            continue;
-        }
-        if !entry.metadata().is_ok_and(|m| m.is_file() && m.len() == len) {
+    for (_, backup) in backups_in(path.parent()?) {
+        if !std::fs::metadata(&backup).is_ok_and(|m| m.is_file() && m.len() == len) {
             continue;
         }
         let same = (|| {
             source.rewind()?;
-            same_contents(source, &mut document::open_disk_file(&entry.path())?)
+            same_contents(source, &mut document::open_disk_file(&backup)?)
         })();
         match same {
-            Ok(true) => return Some(entry.path()),
+            Ok(true) => return Some(backup),
             Ok(false) => {}
             Err(e) => log::error("settings backup compare", &e),
         }
@@ -1135,6 +1134,22 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_named_like_a_backup_is_not_taken_for_one() {
+        // The same rule decides what is a backup when looking for an existing copy as when
+        // pruning: a name `backup_names` does not make is neither, whatever it holds.
+        let dir = test_dir("backup-lookalike");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "broken").unwrap();
+        let lookalike = dir.join(format!("{BACKUP_PREFIX}notes.json"));
+        std::fs::write(&lookalike, "broken").unwrap();
+        let made = back_up(&path).unwrap();
+        assert_ne!(made, lookalike);
+        assert!(backup_order(&made.file_name().unwrap().to_string_lossy()).is_some(), "{}", made.display());
+        assert_eq!(std::fs::read_to_string(&made).unwrap(), "broken");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

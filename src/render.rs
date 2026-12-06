@@ -8,7 +8,7 @@
 use comrak::nodes::{AstNode, NodeHtmlBlock, NodeValue};
 use comrak::{Arena, Options, format_html, parse_document};
 
-use crate::settings::{AppSettings, Theme, is_hex_color};
+use crate::settings::{AppSettings, Theme, is_hex_color, unquoted_font_name};
 
 fn options() -> Options<'static> {
     let mut o = Options::default();
@@ -193,21 +193,33 @@ const GENERIC_FAMILIES: [&str; 6] = ["serif", "sans-serif", "monospace", "cursiv
 
 /// Formats a comma-separated family list for CSS.
 ///
+/// A name wrapped whole in one pair of matching quotes, as the settings accept
+/// (`settings::unquoted_font_name`), is the name inside them, trimmed; quoted, a generic
+/// family's keyword stays a font name, as it is in CSS. Every other name is written
+/// as a CSS string.
+///
 /// Security: escaping for the CSS string grammar is not enough here — the result lands
 /// in a `<style>` element, which the HTML tokenizer ends at a literal `</style`
 /// regardless of CSS quoting. Parts containing `<` or `>` are dropped outright. So are
 /// parts with control characters: a CSS string also ends at a newline (LF, CR or FF),
-/// as a bad string, and a `}` after it would close the rule. No font name has one.
+/// as a bad string, and a `}` after it would close the rule. No font name has one. The
+/// name inside quotes is escaped like any other: only the outer pair is taken off.
 pub fn format_css_font_family(value: &str) -> String {
     value
         .split(',')
         .map(str::trim)
-        .filter(|p| !p.is_empty() && !p.contains(['<', '>']) && !p.contains(char::is_control))
-        .map(|p| {
-            if GENERIC_FAMILIES.iter().any(|g| g.eq_ignore_ascii_case(p)) {
-                p.to_string()
+        .filter(|p| !p.contains(['<', '>']) && !p.contains(char::is_control))
+        .filter_map(|p| {
+            let (name, quoted) = match unquoted_font_name(p) {
+                Some(inner) => (inner.trim(), true),
+                None => (p, false),
+            };
+            if name.is_empty() {
+                None
+            } else if !quoted && GENERIC_FAMILIES.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+                Some(name.to_string())
             } else {
-                format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))
+                Some(format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
             }
         })
         .collect::<Vec<_>>()
@@ -295,6 +307,22 @@ mod tests {
     fn font_family_cannot_break_out_of_style() {
         assert_eq!(format_css_font_family("a</style><img src=x>, Segoe UI, serif"), "\"Segoe UI\", serif");
         assert_eq!(format_css_font_family("A\"B"), "\"A\\\"B\"");
+    }
+
+    #[test]
+    fn quoted_font_names_are_not_quoted_twice() {
+        // What `settings::is_valid_font_family` (and so the settings dialog) accepts: a name
+        // wrapped whole in one pair of quotes is that name, not one holding quotes.
+        assert_eq!(format_css_font_family("'Yu Gothic UI', sans-serif"), "\"Yu Gothic UI\", sans-serif");
+        assert_eq!(format_css_font_family("\"Cascadia Mono\""), "\"Cascadia Mono\"");
+        assert_eq!(format_css_font_family(" ' Meiryo ' , \"a\""), "\"Meiryo\", \"a\"");
+        // Quoted, a generic family's keyword is a font name in CSS, and stays one.
+        assert_eq!(format_css_font_family("'serif', sans-serif"), "\"serif\", sans-serif");
+        // Nothing inside the quotes: no name.
+        assert_eq!(format_css_font_family("'', \" \", serif"), "serif");
+        // Only one matching pair around the whole is taken off; anything else is escaped.
+        assert_eq!(format_css_font_family("'A\"B'"), "\"A\\\"B\"");
+        assert_eq!(format_css_font_family("'A\""), "\"'A\\\"\"");
     }
 
     #[test]
