@@ -38,7 +38,7 @@ TCP 表を見るのは `unc-leak` だけで、`nav-click` では見ていない�
 | `p2-passive.md` | 開くだけ | `ctrl-img` だけがリクエストまで進む（陽性対照） |
 | `f1-download-data.md` | リンクをクリック | ファイルが保存されない |
 | `f1-download-https.md` | リンクをクリック | 通信もファイル保存もない |
-| `f3-iframe.md` | iframe 内のリンクをクリック | iframe は文字として表示され、通信もない |
+| `f3-iframe.md` | 各リンクをクリック | iframe は要素にならず文字として表示される（`render.rs` の `FETCHING_TAGS`）。`<iframe` が文字になるので、`srcdoc` の中に書いたリンクはプレビュー本体のリンクになる。ガードが止め（`PreviewNavigationBlocked`。F3DATA は Chromium が拒否し記録なし）、通信もない。`run-all.ps1` は省略可のクリックとして扱い、クリックごとの記録は照合しない |
 | `nav-click.md` | 各リンクをクリック | ガードが止める（`PreviewNavigationBlocked`）、外部アプリが起動しない |
 | `f1-download-txt.md` | リンクをクリック | ファイルが保存されない |
 | `local-leak.md` | 開く・リンクをクリック | リスナーに平文のリクエストが届かない（陽性対照の 18440 を除く） |
