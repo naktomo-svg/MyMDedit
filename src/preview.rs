@@ -151,6 +151,33 @@ impl Preview {
         self.pending_self
     }
 
+    /// Whether the controller of start `generation` may still become the preview's: not
+    /// after a stop (which is never undone), nor once a newer start or a close has
+    /// superseded it.
+    fn admit(&self, generation: u32) -> Result<(), ConfigureError> {
+        if self.stopped {
+            return Err(ConfigureError::Stopped);
+        }
+        if generation != self.generation {
+            return Err(ConfigureError::Superseded);
+        }
+        Ok(())
+    }
+
+    /// Makes a fully protected controller the preview's, deciding `admit` in the same
+    /// borrow that sets `ready` — not on an answer from before WebView2 was called. The
+    /// controller it replaces, for the caller to close outside the borrow.
+    fn install(
+        &mut self,
+        controller: &ICoreWebView2Controller,
+        webview: ICoreWebView2,
+        generation: u32,
+    ) -> Result<Option<ICoreWebView2Controller>, ConfigureError> {
+        self.admit(generation)?;
+        self.ready = Some(webview);
+        Ok(self.controller.replace(controller.clone()))
+    }
+
     /// Stops the preview for good (`stop_preview`). Whether this is the first stop: only
     /// that one hides the preview and tells the user — a hostile document can make a
     /// protection fail once per request, and each would otherwise raise the banner again
@@ -806,29 +833,22 @@ fn install_protections(
 /// was stopped or a newer start superseded this one meanwhile.
 fn show(controller: &ICoreWebView2Controller, webview: ICoreWebView2, generation: u32) -> Result<(), ConfigureError> {
     let app = app();
-    let (bounds, background, stopped, current) = {
+    // Stopped: only a restart gets here after a stop, and on_process_failed refuses those;
+    // should another path appear, it still never brings the preview back. Superseded: a
+    // newer start or a close is under way. Either way the caller closes this controller.
+    let (bounds, background) = {
         let p = app.preview.borrow();
-        (p.bounds, p.background, p.stopped, p.generation)
+        p.admit(generation)?;
+        (p.bounds, p.background)
     };
-    if stopped {
-        // Only a restart gets here after a stop, and on_process_failed refuses those;
-        // should another path appear, it still never brings the preview back.
-        return Err(ConfigureError::Stopped);
-    }
-    if generation != current {
-        // A newer start is under way; this controller is closed by the caller.
-        return Err(ConfigureError::Superseded);
-    }
     unsafe {
         log::if_err("ConfigureWebView2 SetBounds", controller.SetBounds(bounds));
         apply_background(controller, background);
         controller.SetIsVisible(true)?;
     }
-    let previous = {
-        let mut p = app.preview.borrow_mut();
-        p.ready = Some(webview);
-        p.controller.replace(controller.clone())
-    };
+    // Asked again: the calls above hand control to WebView2, and a stop or close that
+    // got in meanwhile must not be undone by setting `ready` on the answer from before.
+    let previous = app.preview.borrow_mut().install(controller, webview, generation)?;
     // A controller from an earlier start that nobody closed: its child window would
     // otherwise linger. (No borrow is held: Close can call back into the app.)
     if let Some(old) = previous {
@@ -1223,6 +1243,21 @@ mod tests {
         assert!(p.forget_controller().is_none());
         assert_ne!(p.generation, in_flight, "show() of the start in flight must see Superseded");
         assert!(!p.finish_script(ticket));
+    }
+
+    #[test]
+    fn a_controller_is_admitted_only_while_its_start_is_current_and_not_stopped() {
+        // `show` asks before its WebView2 calls and again when it installs (B4-3): a stop
+        // or close in between must still keep the controller out.
+        let mut p = Preview { generation: 4, ..Default::default() };
+        assert!(p.admit(4).is_ok());
+        assert!(matches!(p.admit(3), Err(ConfigureError::Superseded)));
+        p.forget_controller(); // a close (or a newer start) meanwhile
+        assert!(matches!(p.admit(4), Err(ConfigureError::Superseded)));
+        let current = p.generation;
+        assert!(p.admit(current).is_ok());
+        p.stop();
+        assert!(matches!(p.admit(current), Err(ConfigureError::Stopped)));
     }
 
     #[test]
