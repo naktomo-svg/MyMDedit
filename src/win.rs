@@ -416,6 +416,10 @@ pub fn draw_text(hdc: HDC, text: &mut [u16], rc: &mut RECT, format: DRAW_TEXT_FO
 /// `what` the place it was made for — the first time for that place only. A failure there
 /// tends to repeat on every paint after, and each record is a write to error.log on the UI
 /// thread; once says all there is to say.
+///
+/// Once per process: nothing is forgotten when the call later succeeds, so a failure that
+/// clears up and comes back at the same place is not recorded again until the app
+/// restarts. The first record is the trail; look for it, not for the latest.
 pub fn error_once(context: &str, what: &str, message: impl std::fmt::Display) {
     if first_report(context, what) {
         crate::log::error(context, format!("{what}: {message} (recorded once; repeats are not)"));
