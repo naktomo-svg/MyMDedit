@@ -443,7 +443,7 @@ pub fn read(path: &Path) -> Result<OpenedDocument, ReadError> {
     // Without one, the external-change check and the overwrite check before saving are
     // off for this document until it is next read or saved: logged here, and the user is
     // told once the document is open (`App::warn_if_untracked`).
-    let stamp = stamp(path).inspect_err(|e| log::error("read stamp", e)).ok();
+    let stamp = stamp(path).inspect_err(|e| log::error(&format!("read stamp({})", path.display()), e)).ok();
     let bytes = read_at_most(path, MAX_DOCUMENT_BYTES).map_err(ReadError::Io)?;
     let (content, format) = decode(bytes).inspect_err(|e| {
         if !matches!(e, ReadError::Io(_)) {
