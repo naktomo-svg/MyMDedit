@@ -2370,43 +2370,52 @@ impl App {
         Some(menu)
     }
 
-    /// The toolbar button's menu. Returns the chosen command, which the caller runs while
-    /// still inside the scope, before what waited on the menu is delivered.
-    fn show_dropdown(&self, _modal: &ModalScope, button_id: u16) -> Option<u16> {
-        let ui = self.ui.get();
-        let index = TOOL_BUTTONS.iter().position(|b| b.id == button_id)?;
-        let button = ui.buttons[index];
-        let items: &[(u16, &str)] = if button_id == ID_HEADING {
-            &[(ID_H1, "見出し1\t# 見出し"), (ID_H2, "見出し2\t## 見出し"), (ID_H3, "見出し3\t### 見出し")]
-        } else {
-            &[
-                (ID_QUOTE, "引用\t> 引用文"),
-                (ID_RULE, "水平線\t---"),
-                (ID_IMAGE, "画像\t![代替テキスト](URL)"),
-                (ID_TABLE, "テーブル"),
-                (ID_STRIKE, "取り消し線\t~~取り消し線~~"),
-                (ID_CODE_BLOCK, "コードブロック\t```"),
-                (ID_TASK, "タスクリスト\t- [ ] タスク"),
-            ]
+    /// The toolbar button's menu, and the command chosen from it, run here: inside the
+    /// scope (this method holds `&ModalScope`, so the scope cannot end before the command
+    /// has run), before what waited on the menu is delivered — a probe result delivered
+    /// first could open another file, and 見出し1 would then land on that file. Every
+    /// item is a command without modal UI (one that had it would be refused, with a beep).
+    fn run_dropdown(&self, _modal: &ModalScope, button_id: u16) {
+        let choice = || -> Option<u16> {
+            let ui = self.ui.get();
+            let index = TOOL_BUTTONS.iter().position(|b| b.id == button_id)?;
+            let button = ui.buttons[index];
+            let items: &[(u16, &str)] = if button_id == ID_HEADING {
+                &[(ID_H1, "見出し1\t# 見出し"), (ID_H2, "見出し2\t## 見出し"), (ID_H3, "見出し3\t### 見出し")]
+            } else {
+                &[
+                    (ID_QUOTE, "引用\t> 引用文"),
+                    (ID_RULE, "水平線\t---"),
+                    (ID_IMAGE, "画像\t![代替テキスト](URL)"),
+                    (ID_TABLE, "テーブル"),
+                    (ID_STRIKE, "取り消し線\t~~取り消し線~~"),
+                    (ID_CODE_BLOCK, "コードブロック\t```"),
+                    (ID_TASK, "タスクリスト\t- [ ] タスク"),
+                ]
+            };
+            let menu = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text)))?;
+            let cmd = unsafe {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(button, &mut rc);
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                    rc.left,
+                    rc.bottom,
+                    None,
+                    ui.hwnd,
+                    None,
+                );
+                let _ = DestroyMenu(menu);
+                cmd.0
+            };
+            // TrackPopupMenu answers 0 for "none chosen"; the ids are this menu's own u16s.
+            u16::try_from(cmd).ok().filter(|&c| c != 0)
         };
-        let menu = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text)))?;
-        let cmd = unsafe {
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(button, &mut rc);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                rc.left,
-                rc.bottom,
-                None,
-                ui.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0
-        };
-        // TrackPopupMenu answers 0 for "none chosen"; the ids are this menu's own u16s.
-        u16::try_from(cmd).ok().filter(|&c| c != 0)
+        match choice() {
+            Some(cmd) => self.command(cmd),
+            None => self.editor().focus(),
+        }
     }
 
     // ---- help ------------------------------------------------------------------------
@@ -2530,14 +2539,7 @@ impl App {
     /// inside the menu's scope, before what waited on it is delivered.
     fn dropdown_command(&self, id: u16) {
         let Some(modal) = self.modal_or_beep() else { return };
-        // The chosen command runs inside the scope, before what arrived while the menu
-        // was up is delivered as `modal` ends: a probe result delivered first could open
-        // another file, and 見出し1 would then land on that file. Every item is a
-        // command without modal UI (one that had it would be refused here, with a beep).
-        match self.show_dropdown(&modal, id) {
-            Some(cmd) => self.command(cmd),
-            None => self.editor().focus(),
-        }
+        self.run_dropdown(&modal, id);
     }
 
     /// The system's UI fonts changed (設定 → アクセシビリティ → テキストのサイズ, or the
@@ -2979,14 +2981,15 @@ mod tests {
 
     /// The toolbar menu's choice runs inside its scope, before what waited on the menu
     /// is delivered (a delivered probe result can open another file under the choice).
+    /// Enforced by `run_dropdown` holding `&ModalScope` while it runs the command; this
+    /// only checks, as a second line, that the command is still run there.
     #[test]
     fn a_dropdown_choice_runs_before_the_scope_delivers() {
         let source = include_str!("app.rs");
-        let start = source.find(concat!("fn dropdown_", "command(")).expect("dropdown_command");
+        let start = source.find(concat!("fn run_", "dropdown(&self, _modal: &ModalScope")).expect("run_dropdown");
         let body = &source[start..];
         let body = &body[..body[3..].find("\n    fn ").map_or(body.len(), |e| e + 3)];
         assert!(body.contains("self.command(cmd)"), "{body}");
-        assert!(!body.contains(concat!("drop(", "modal)")), "the scope must outlive the chosen command");
     }
 
     /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
