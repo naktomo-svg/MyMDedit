@@ -938,6 +938,25 @@ fn file_error_message(message: &str, e: &ReadError) -> String {
     format!("{message} ({e})")
 }
 
+/// What had just happened to a file whose stamp could not be taken.
+#[derive(Clone, Copy)]
+enum Untracked {
+    Read,
+    Saved,
+}
+
+/// The banner for a file whose stamp could not be taken (`App::warn_if_untracked`).
+fn untracked_message(what: Untracked, path: &Path) -> String {
+    let done = match what {
+        Untracked::Read => "読み込みましたが、読み込んだ",
+        Untracked::Saved => "保存しましたが、保存した",
+    };
+    format!(
+        "{done}ファイルの更新日時とサイズを記録できませんでした: {}  次に開くか保存するまで、別のアプリによる変更を検知できません。",
+        path.display()
+    )
+}
+
 /// The "can't do that now" answer to a click or a key.
 fn beep() {
     unsafe {
@@ -1997,7 +2016,22 @@ impl App {
     /// can never describe different files.
     fn apply_opened(&self, doc: OpenedDocument, context: &str, message: &str) {
         if self.load_document(&doc.content, (Some(doc.path.clone()), doc.format, doc.stamp), context, message) {
+            self.warn_if_untracked(Untracked::Read, &doc.path, doc.stamp);
             self.record_recent_folder(&doc.path);
+        }
+    }
+
+    /// The document is now `path`, recorded at `stamp`. Without a stamp, neither the
+    /// external-change check nor the overwrite check before saving has anything to compare
+    /// with, for this document, until it is next read or saved: a protection the user
+    /// relies on must not go away silently, whichever way the file came in.
+    fn warn_if_untracked(&self, what: Untracked, path: &Path, stamp: Option<FileStamp>) {
+        if stamp.is_none() {
+            let context = match what {
+                Untracked::Read => "Read stamp",
+                Untracked::Saved => "Save stamp",
+            };
+            self.report_error(context, &untracked_message(what, path), None);
         }
     }
 
@@ -2099,21 +2133,12 @@ impl App {
 
     /// After a successful write to `path` in `format`: the document is that file (a save
     /// as switches to it; a save names the same one again), clean, and what is on disk
-    /// is now ours — the version `save_atomic` stamped as it wrote it.
-    ///
-    /// Without that stamp, neither the external-change check nor the overwrite check
-    /// before saving has anything to compare with, for this document, until it is next
-    /// read or saved. A protection the user relies on must not go away silently.
+    /// is now ours — the version `save_atomic` stamped as it wrote it (without one, the
+    /// user is told: `warn_if_untracked`).
     fn record_saved(&self, path: &Path, format: DocumentFormat, stamp: Option<FileStamp>) {
         self.state.borrow_mut().doc.set_document(Some(path.to_path_buf()), format, stamp);
         self.mark_clean();
-        if stamp.is_none() {
-            self.report_error(
-                "Save stamp",
-                &format!("保存しましたが、保存したファイルの更新日時とサイズを記録できませんでした: {}  次に開くか保存するまで、別のアプリによる変更を検知できません。", path.display()),
-                None,
-            );
-        }
+        self.warn_if_untracked(Untracked::Saved, path, stamp);
     }
 
     // ---- external changes: `disk_check` ---------------------------------------------
@@ -2933,6 +2958,17 @@ mod tests {
         let calls = source.matches(concat!(".deliver_", "deferred()")).count();
         // `App::modal`'s follow-up and the folder-probe doorbell (no modal of its own).
         assert_eq!(calls, 2, "a new deliver_deferred() call: should it be a ModalScope instead?");
+    }
+
+    /// A file whose stamp could not be taken is named, with what did succeed, whichever
+    /// way it came in: the external-change check is off for it either way.
+    #[test]
+    fn an_untracked_file_is_reported_on_read_and_on_save() {
+        use super::{Untracked, untracked_message};
+        let path = std::path::Path::new(r"C:\d\a.md");
+        let tail = r"の更新日時とサイズを記録できませんでした: C:\d\a.md  次に開くか保存するまで、別のアプリによる変更を検知できません。";
+        assert_eq!(untracked_message(Untracked::Saved, path), format!("保存しましたが、保存したファイル{tail}"));
+        assert_eq!(untracked_message(Untracked::Read, path), format!("読み込みましたが、読み込んだファイル{tail}"));
     }
 
     #[test]
