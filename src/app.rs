@@ -300,6 +300,7 @@ const TOOL_BUTTONS: [ToolButton; TOOL_BUTTON_COUNT] = [
     },
 ];
 
+/// The handles of the window's fonts, lent by [`FontOwners`].
 #[derive(Clone, Copy, Default)]
 struct Fonts {
     ui: HFONT,
@@ -307,6 +308,28 @@ struct Fonts {
     icon: HFONT,
     icon_small: HFONT,
     menu: HFONT,
+}
+
+/// The window's fonts, deleted when dropped. `create_fonts` replaces them whole, and only
+/// after `ui` holds the new handles, so no handle in `Ui::fonts` outlives its font.
+struct FontOwners {
+    ui: win::OwnedFont,
+    bold: win::OwnedFont,
+    icon: win::OwnedFont,
+    icon_small: win::OwnedFont,
+    menu: win::OwnedFont,
+}
+
+impl FontOwners {
+    fn handles(&self) -> Fonts {
+        Fonts {
+            ui: self.ui.handle(),
+            bold: self.bold.handle(),
+            icon: self.icon.handle(),
+            icon_small: self.icon_small.handle(),
+            menu: self.menu.handle(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -700,6 +723,8 @@ impl Drop for SuppressDirty<'_> {
 
 pub struct App {
     ui: Cell<Ui>,
+    /// The fonts whose handles `ui.fonts` holds; `None` until the window is built.
+    fonts: Cell<Option<FontOwners>>,
     /// The current theme's colors. A `Cell`, not part of `state`: `main_proc` reads it for
     /// every message (the menu bar's painting), and a `state` borrow there would panic on
     /// any message that arrives while `state` is mutably borrowed.
@@ -759,6 +784,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
 
     let app = Rc::new(App {
         ui: Cell::new(Ui::default()),
+        fonts: Cell::new(None),
         palette: Cell::new(Palette::new(dark)),
         state: RefCell::new(State {
             doc: DocState::default(),
@@ -1154,18 +1180,17 @@ impl App {
     fn create_fonts(&self) {
         let dpi = self.ui.get().dpi;
         let icon_face = self.state.borrow().icon_face;
-        let fonts = Fonts {
+        let fonts = FontOwners {
             ui: win::message_font(dpi, false),
             bold: win::message_font(dpi, true),
             icon: win::font(icon_face, scale(16, dpi), false),
             icon_small: win::font(icon_face, scale(10, dpi), false),
             menu: win::menu_font(dpi),
         };
-        let mut old = Fonts::default();
-        self.update_ui(|ui| old = std::mem::replace(&mut ui.fonts, fonts));
-        for f in [old.ui, old.bold, old.icon, old.icon_small, old.menu] {
-            win::delete_font(f);
-        }
+        let handles = fonts.handles();
+        self.update_ui(|ui| ui.fonts = handles);
+        // The old fonts are deleted only now, with `ui` no longer holding their handles.
+        drop(self.fonts.replace(Some(fonts)));
     }
 
     // ---- theme, fonts, layout -----------------------------------------------------

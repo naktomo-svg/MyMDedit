@@ -250,7 +250,7 @@ pub fn dialog_window_size(client: (i32, i32), dpi: u32) -> (i32, i32) {
 /// The first half of a hand-built dialog's `WM_DPICHANGED` (the system scales neither its
 /// controls nor its fonts): keeps the top-left of the system's `suggested` rectangle and
 /// sizes the frame so that `client` DIPs fit at the new `dpi`. The caller then places its
-/// controls with [`place_control`] and only after that deletes its old fonts.
+/// controls with [`place_control`] and only after that drops its old fonts.
 pub fn move_dialog_for_dpi(hwnd: HWND, suggested: &RECT, client: (i32, i32), dpi: u32, what: &str) {
     let (w, h) = dialog_window_size(client, dpi);
     unsafe {
@@ -266,13 +266,13 @@ pub type DipRect = (i32, i32, i32, i32);
 
 /// Moves and resizes a dialog's control to `rect` at `dpi` and gives it `font`. The
 /// control keeps its text and selection.
-pub fn place_control(hwnd: HWND, rect: DipRect, dpi: u32, font: HFONT, what: &str) {
+pub fn place_control(hwnd: HWND, rect: DipRect, dpi: u32, font: &OwnedFont, what: &str) {
     let s = |v: i32| scale(v, dpi);
     let (x, y, cx, cy) = rect;
     unsafe {
         crate::log::if_err(what, SetWindowPos(hwnd, None, s(x), s(y), s(cx), s(cy), SWP_NOZORDER | SWP_NOACTIVATE));
     }
-    send(hwnd, WM_SETFONT, font.0 as usize, 1);
+    send(hwnd, WM_SETFONT, font.handle().0 as usize, 1);
 }
 
 /// `(x, y)` moved as little as possible to put the `w`×`h` box inside `area`; a box
@@ -325,19 +325,44 @@ fn nonclient_fonts(dpi: u32) -> (LOGFONTW, LOGFONTW) {
     }
 }
 
+/// A font this app created, deleted when dropped. Windows and DCs only borrow its
+/// `handle`: whoever holds the `OwnedFont` keeps it until nothing uses the handle, so a
+/// replacement is given to the controls first and the old value dropped after
+/// ([`place_control`] takes `&OwnedFont` for that reason). Not `Clone` or `Copy`, so a
+/// font is deleted exactly once.
+pub struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    /// The handle to hand to `WM_SETFONT` or `SelectObject`, valid while `self` lives.
+    /// Null for a font that could not be created (the System font is then used).
+    pub fn handle(&self) -> HFONT {
+        self.0
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        // Fails for a font still selected into a DC (a leak) or a handle that is no
+        // longer a font: either is worth a trace, and the log cannot tell which.
+        if !self.0.is_invalid() && !unsafe { DeleteObject(HGDIOBJ(self.0.0)) }.as_bool() {
+            crate::log::error("DeleteObject", "font still selected into a DC (leaked) or already deleted");
+        }
+    }
+}
+
 /// A created font, or the failure logged (a null HFONT makes the control fall back to
 /// the System font, which is all that can be done about it).
-fn checked(f: HFONT, what: &str) -> HFONT {
+fn checked(f: HFONT, what: &str) -> OwnedFont {
     // CreateFont(Indirect) does not set the thread's last error, so there is no reason
     // to give beyond which font it was.
     if f.is_invalid() {
         crate::log::error("CreateFont", format!("{what}: could not be created"));
     }
-    f
+    OwnedFont(f)
 }
 
 /// The system message font (what dialogs use) at `dpi`, optionally bold.
-pub fn message_font(dpi: u32, bold: bool) -> HFONT {
+pub fn message_font(dpi: u32, bold: bool) -> OwnedFont {
     let mut lf = nonclient_fonts(dpi).0;
     if bold {
         lf.lfWeight = FW_BOLD.0 as i32;
@@ -345,13 +370,13 @@ pub fn message_font(dpi: u32, bold: bool) -> HFONT {
     checked(unsafe { CreateFontIndirectW(&lf) }, "message font")
 }
 
-pub fn menu_font(dpi: u32) -> HFONT {
+pub fn menu_font(dpi: u32) -> OwnedFont {
     let lf = nonclient_fonts(dpi).1;
     checked(unsafe { CreateFontIndirectW(&lf) }, "menu font")
 }
 
 /// A font of `face` whose em height is `px` device pixels.
-pub fn font(face: &str, px: i32, bold: bool) -> HFONT {
+pub fn font(face: &str, px: i32, bold: bool) -> OwnedFont {
     let what = format!("{face} {px}px");
     let face = HSTRING::from(face);
     let f = unsafe {
@@ -373,14 +398,6 @@ pub fn font(face: &str, px: i32, bold: bool) -> HFONT {
         )
     };
     checked(f, &what)
-}
-
-pub fn delete_font(f: HFONT) {
-    // Fails for a font still selected into a DC (a leak) or a handle that is no longer a
-    // font (deleted twice): either is worth a trace, and the log cannot tell which.
-    if !f.is_invalid() && !unsafe { DeleteObject(HGDIOBJ(f.0)) }.as_bool() {
-        crate::log::error("DeleteObject", "font still selected into a DC (leaked) or already deleted");
-    }
 }
 
 /// `1234567` → `1,234,567` (what the original's `N0` format produced in ja-JP).
@@ -653,6 +670,20 @@ mod tests {
         drop(data);
         assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 42);
         unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn an_owned_font_is_deleted_when_dropped() {
+        use windows::Win32::Graphics::Gdi::{GetObjectW, HGDIOBJ, LOGFONTW};
+        let font = super::font("Segoe UI", 12, false);
+        let handle = font.handle();
+        let read = || {
+            let mut lf = LOGFONTW::default();
+            unsafe { GetObjectW(HGDIOBJ(handle.0), size_of::<LOGFONTW>() as i32, Some(&raw mut lf as *mut _)) }
+        };
+        assert!(read() > 0, "a live font");
+        drop(font);
+        assert_eq!(read(), 0, "deleted with its owner");
     }
 
     #[test]
