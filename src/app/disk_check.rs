@@ -55,9 +55,11 @@ impl DiskCheckState {
 }
 
 /// The worker's body: `check` the file, send the verdict through `tx`, then ring
-/// `doorbell`. A verdict is sent even when `check` panics — "unchanged", as for a file
-/// that could not be looked at (`check_disk`) — because the result is the only thing that
-/// clears `running`: without one, no check would ever run again, and nobody would know.
+/// `doorbell`. A verdict is sent however the body ends — on a panic anywhere in it,
+/// "unchanged", as for a file that could not be looked at (`check_disk`) — because the
+/// result is the only thing that clears `running`: without one, no check would ever run
+/// again, and nobody would know. Sending is `Delivery`'s drop, so no early exit or panic
+/// can skip it.
 fn run_check(
     path: PathBuf,
     recorded: FileStamp,
@@ -65,18 +67,34 @@ fn run_check(
     check: impl FnOnce(&Path, FileStamp) -> DiskChange,
     doorbell: impl FnOnce(),
 ) {
-    // Unwind safety: `check` only reads the path and the stamp, and owns nothing that
-    // outlives the panic.
-    let change =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path, recorded))).unwrap_or_else(|_| {
+    let mut delivery = Delivery { tx, path: path.clone(), recorded, change: None, doorbell: Some(doorbell) };
+    delivery.change = Some(check(&path, recorded));
+}
+
+/// Sends a check's verdict when dropped (see `run_check`).
+struct Delivery<'a, F: FnOnce()> {
+    tx: &'a Sender<CheckResult>,
+    path: PathBuf,
+    recorded: FileStamp,
+    /// `None` until the check has answered: dropped without one, it panicked.
+    change: Option<DiskChange>,
+    doorbell: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for Delivery<'_, F> {
+    fn drop(&mut self) {
+        let change = self.change.take().unwrap_or_else(|| {
             // The panic hook has already recorded what and where.
-            log::error("DiskCheck", "the check panicked; taken as unchanged");
+            log::error("DiskCheck", "the check ended without a verdict; taken as unchanged");
             DiskChange::Unchanged
         });
-    if tx.send((path, recorded, change)).is_err() {
-        return; // The app is gone.
+        if self.tx.send((std::mem::take(&mut self.path), self.recorded, change)).is_err() {
+            return; // The app is gone.
+        }
+        if let Some(doorbell) = self.doorbell.take() {
+            doorbell();
+        }
     }
-    doorbell();
 }
 
 impl App {
@@ -186,10 +204,11 @@ mod tests {
         let (path, stamp) = a_stamp();
         let (tx, rx) = std::sync::mpsc::channel();
         let rang = Cell::new(false);
+        // The panic still ends the worker thread; what matters is what it left behind.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_check(path.clone(), stamp, &tx, |_, _| panic!("check_disk panicked"), || rang.set(true));
         }));
-        assert!(outcome.is_ok(), "the panic escaped the worker's body");
+        assert!(outcome.is_err());
         assert_eq!(rx.try_recv().unwrap(), (path, stamp, DiskChange::Unchanged));
         assert!(rang.get());
     }
