@@ -119,12 +119,15 @@ pub fn is_valid_font_family(s: &str) -> bool {
     !names.is_empty()
         && s.encode_utf16().count() <= limits::MAX_FONT_FAMILY_LEN
         && !s.contains(char::is_control)
-        && names.iter().all(|n| is_valid_font_name(unquoted(n)))
+        && names.iter().all(|n| is_valid_font_name(unquoted_font_name(n).unwrap_or(n)))
 }
 
-/// `name` without one pair of matching quotes around the whole of it, if it has them.
-fn unquoted(name: &str) -> &str {
-    ['"', '\''].into_iter().find_map(|q| name.strip_prefix(q).and_then(|n| n.strip_suffix(q))).unwrap_or(name)
+/// What is inside one pair of matching quotes (`"…"` or `'…'`) around the whole of a font
+/// name, or `None` when it is not wrapped so. The one place this rule lives: the check
+/// above and the preview's CSS (`render::format_css_font_family`) both read names by it,
+/// so a name the settings accept is the name the preview asks for.
+pub fn unquoted_font_name(name: &str) -> Option<&str> {
+    ['"', '\''].into_iter().find_map(|q| name.strip_prefix(q).and_then(|n| n.strip_suffix(q)))
 }
 
 /// One font name, its quotes already taken off.
