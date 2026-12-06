@@ -21,9 +21,26 @@ use crate::win::WM_APP_OPEN_DROPPED;
 /// The file commands' own state.
 #[derive(Default)]
 pub(super) struct FileState {
-    /// The file of the last drop, waiting for `WM_APP_OPEN_DROPPED`. Only a slot, not a
-    /// queue: a second drop before it is opened replaces the first.
+    /// The dropped file waiting for `WM_APP_OPEN_DROPPED`. Only a slot, not a queue: a
+    /// second drop before it is opened is refused (`hold_drop`).
     dropped: RefCell<Option<PathBuf>>,
+}
+
+impl FileState {
+    /// Keeps `path` until `take_drop`; handed back when a drop is already waiting.
+    fn hold_drop(&self, path: PathBuf) -> Result<(), PathBuf> {
+        let mut dropped = self.dropped.borrow_mut();
+        if dropped.is_some() {
+            return Err(path);
+        }
+        *dropped = Some(path);
+        Ok(())
+    }
+
+    /// The waiting drop, if any; the slot is free again.
+    fn take_drop(&self) -> Option<PathBuf> {
+        self.dropped.borrow_mut().take()
+    }
 }
 
 impl App {
@@ -171,8 +188,10 @@ impl App {
     /// A file dropped on the window. Opened later, from `WM_APP_OPEN_DROPPED`: an editor
     /// drop arrives from inside the dragging program's drag loop, which must not wait on
     /// the discard prompt. A drop while a modal of ours is up is refused, not deferred —
-    /// the user can drop it again once the dialog is gone. Every refusal goes through
-    /// `refuse_drop`, so the user hears it, as for any other refused click or key.
+    /// the user can drop it again once the dialog is gone. So is a drop while an earlier
+    /// one is still waiting to be opened: the first is the file the user is about to see.
+    /// Every refusal goes through `refuse_drop`, so the user hears it, as for any other
+    /// refused click or key.
     pub(super) fn on_file_dropped(&self, path: Option<PathBuf>) {
         let Some(path) = path else {
             return refuse_drop("could not read the dropped file's name");
@@ -180,10 +199,12 @@ impl App {
         if self.modal_state.is_up() {
             return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
         }
-        *self.file.dropped.borrow_mut() = Some(path);
+        if let Err(path) = self.file.hold_drop(path) {
+            return refuse_drop(format!("ignored a drop while an earlier one waits to be opened: {}", path.display()));
+        }
         unsafe {
             if let Err(e) = PostMessageW(Some(self.hwnd()), WM_APP_OPEN_DROPPED, WPARAM(0), LPARAM(0)) {
-                self.file.dropped.borrow_mut().take();
+                self.file.take_drop();
                 refuse_drop(format!("PostMessage: {e}"));
             }
         }
@@ -192,7 +213,7 @@ impl App {
     /// Opens the dropped file the way 開く does (`open_path`): the same discard prompt
     /// and the same read, so the same errors.
     pub(super) fn open_dropped(&self) {
-        let Some(path) = self.file.dropped.borrow_mut().take() else { return };
+        let Some(path) = self.file.take_drop() else { return };
         if self.close_confirmed.get() {
             return;
         }
@@ -377,6 +398,18 @@ fn refuse_drop(why: impl std::fmt::Display) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drop while an earlier one is still waiting to be opened is refused, not put in
+    /// its place: the first file is the one the user is about to see opened.
+    #[test]
+    fn a_second_drop_waits_for_the_first_to_be_opened() {
+        let state = FileState::default();
+        assert!(state.hold_drop(PathBuf::from(r"C:\a.md")).is_ok());
+        assert_eq!(state.hold_drop(PathBuf::from(r"C:\b.md")), Err(PathBuf::from(r"C:\b.md")));
+        assert_eq!(state.take_drop(), Some(PathBuf::from(r"C:\a.md")));
+        assert_eq!(state.take_drop(), None);
+        assert!(state.hold_drop(PathBuf::from(r"C:\b.md")).is_ok(), "taken, the slot is free again");
+    }
 
     /// A file whose stamp could not be taken is named, with what did succeed, whichever
     /// way it came in: the external-change check is off for it either way.
