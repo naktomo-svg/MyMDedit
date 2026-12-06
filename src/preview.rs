@@ -179,6 +179,9 @@ impl Preview {
         generation: u32,
     ) -> Result<Option<ICoreWebView2Controller>, ConfigureError> {
         self.admit(generation)?;
+        // A new WebView numbers its navigations afresh, and the controller it replaces
+        // need not have gone through `forget_controller`.
+        self.decided = DecidedNavigations::default();
         self.ready = Some(webview);
         Ok(self.controller.replace(controller.clone()))
     }
@@ -395,7 +398,10 @@ const DECIDED_KEPT: usize = 32;
 struct DecidedNavigations(std::collections::VecDeque<(u64, GuardDecision)>);
 
 impl DecidedNavigations {
+    /// A second decision about the same id (a redirect raises NavigationStarting again
+    /// with it) replaces the first: only the latest says how the navigation ends.
     fn record(&mut self, id: u64, decision: GuardDecision) {
+        self.take(id);
         if self.0.len() >= DECIDED_KEPT {
             self.0.pop_front();
         }
@@ -1431,5 +1437,17 @@ mod tests {
         p.decided.record(1, GuardDecision::Cancelled);
         p.forget_controller();
         assert_eq!(p.decided.take(1), None);
+    }
+
+    /// The guard can decide about one id twice (a redirect raises NavigationStarting
+    /// again with the same id). Only the latest decision holds: a stale Cancelled would
+    /// silence the newest render's failure.
+    #[test]
+    fn deciding_an_id_again_replaces_the_earlier_decision() {
+        let mut d = DecidedNavigations::default();
+        d.record(7, GuardDecision::Cancelled);
+        d.record(7, GuardDecision::Allowed);
+        assert_eq!(d.take(7), Some(GuardDecision::Allowed));
+        assert_eq!(d.take(7), None);
     }
 }
