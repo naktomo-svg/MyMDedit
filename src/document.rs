@@ -455,7 +455,26 @@ pub fn read(path: &Path) -> Result<OpenedDocument, ReadError> {
 /// The bytes go to a sibling temp file first (a sibling, not %TEMP%, so the swap stays
 /// on one volume) and are then swapped in. A disk-full, a dropped network drive or a
 /// crash midway leaves the original intact rather than truncated.
-pub fn save_atomic(path: &Path, content: &str, format: &DocumentFormat) -> io::Result<()> {
+///
+/// Returns the stamp of the version written, for the external-change check to compare the
+/// disk with, or `None` (logged) when it could not be taken — the caller must then let
+/// the user know that check is off. Taken from the temp file before the swap, as part of
+/// writing it: stamping `path` afterwards would take a write that lands in between for
+/// ours, and the next save would overwrite it without asking.
+pub fn save_atomic(path: &Path, content: &str, format: &DocumentFormat) -> io::Result<Option<FileStamp>> {
+    save_atomic_with(path, content, format, &SYSTEM_FILE_OPS)
+}
+
+/// Whether the target or one of its siblings exists is asked through `ops.exists`, which
+/// can answer "cannot tell" (`Err`). Every decision taken on it leans the safe way then:
+/// nothing is overwritten or created on a guess, and nothing that may be the only copy of
+/// something is deleted.
+fn save_atomic_with(
+    path: &Path,
+    content: &str,
+    format: &DocumentFormat,
+    ops: &FileOps,
+) -> io::Result<Option<FileStamp>> {
     let full = resolve_symlink(&std::path::absolute(path)?)?;
     let dir = full
         .parent()
@@ -466,20 +485,33 @@ pub fn save_atomic(path: &Path, content: &str, format: &DocumentFormat) -> io::R
     let backup = dir.join(sibling_name(file_name, &format!(".{:016x}.bak", random_u64())));
 
     let bytes = encode(&line_endings::normalize(content, format.line_ending), format);
-    let existed = full.exists();
-    let result = (|| {
+    // Not knowing whether the target exists is not knowing which way to write it: taken
+    // for "no", the save would fail on the existing file with a misleading error. Stop
+    // here, before anything is created.
+    let existed = (ops.exists)(&full)?;
+    let result = (|| -> io::Result<Option<FileStamp>> {
         {
             let mut file = fs::File::create_new(&temp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        if existed { swap_into_place(&full, &temp, &backup, &SYSTEM_FILE_OPS) } else { move_file(&temp, &full, false) }
+        // Nobody else knows the temp file's name, so this is the version we wrote. The
+        // swap keeps its last-write time and size (ReplaceFile and MoveFileEx alike;
+        // `a_save_returns_the_stamp_of_what_it_wrote`).
+        let written = stamp(&temp).inspect_err(|e| log::error("save_atomic stamp", e)).ok();
+        if existed {
+            swap_into_place(&full, &temp, &backup, ops)?
+        } else {
+            (ops.rename)(&temp, &full, false)?
+        }
+        Ok(written)
     })();
 
     match &result {
-        // The target was there before and is gone now: the temp file is the only copy of
-        // the document on disk, so it must survive, and the user must learn where it is.
-        Err(e) if existed && !full.exists() && temp.exists() => {
+        // The target was there before and is gone now (or cannot be told to be there): the
+        // temp file may be the only copy of the document on disk, so it must survive —
+        // unless it is known to be gone — and the user must learn where it is.
+        Err(e) if existed && !matches!((ops.exists)(&full), Ok(true)) && !matches!((ops.exists)(&temp), Ok(false)) => {
             return Err(io::Error::new(
                 e.kind(),
                 format!("{e}（保存しようとした内容は {} に残しています）", temp.display()),
@@ -536,9 +568,10 @@ fn resolve_symlink(full: &Path) -> io::Result<PathBuf> {
 struct FileOps {
     replace: fn(target: &Path, replacement: &Path, backup: &Path) -> io::Result<()>,
     rename: fn(from: &Path, to: &Path, overwrite: bool) -> io::Result<()>,
+    exists: fn(&Path) -> io::Result<bool>,
 }
 
-const SYSTEM_FILE_OPS: FileOps = FileOps { replace: replace_file, rename: move_file };
+const SYSTEM_FILE_OPS: FileOps = FileOps { replace: replace_file, rename: move_file, exists: Path::try_exists };
 
 /// Replaces existing `full` with `temp`, keeping the original recoverable at every step.
 ///
@@ -551,10 +584,19 @@ fn swap_into_place(full: &Path, temp: &Path, backup: &Path, ops: &FileOps) -> io
     let replaced = (ops.replace)(full, temp, backup);
     if let Err(e) = replaced {
         log::error(&format!("save_atomic({}) ReplaceFile failed", full.display()), &e);
-        if !full.exists() && backup.exists() {
-            // Restore the original before trying anything else.
+        // Restore the original before trying anything else, unless that is known to be
+        // unneeded (the target is there) or impossible (there is no backup). When either
+        // cannot be told, try: the rename never overwrites, so at worst it fails.
+        let (full_there, backup_there) = ((ops.exists)(full), (ops.exists)(backup));
+        if !matches!(full_there, Ok(true)) && !matches!(backup_there, Ok(false)) {
+            let sure = full_there.is_ok() && backup_there.is_ok();
             (ops.rename)(backup, full, false).map_err(|restore| {
-                io::Error::new(restore.kind(), format!("{e}（元のファイルは {} に退避されています）", backup.display()))
+                let note = if sure {
+                    "に退避されています"
+                } else {
+                    "に退避されている可能性があります"
+                };
+                io::Error::new(restore.kind(), format!("{e}（元のファイルは {}{note}）", backup.display()))
             })?;
         }
         // Not every file system supports ReplaceFile (notably some network shares).
@@ -567,11 +609,13 @@ fn swap_into_place(full: &Path, temp: &Path, backup: &Path, ops: &FileOps) -> io
     Ok(())
 }
 
+/// Removes `path` if it is there. Asked of the removal itself rather than of
+/// `Path::exists`, which answers "no" for "cannot tell" and so skipped it silently.
 fn remove_if_exists(path: &Path) {
-    if path.exists()
-        && let Err(e) = fs::remove_file(path)
-    {
-        log::error(&format!("remove {}", path.display()), e);
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if says_not_there(&e) => {}
+        Err(e) => log::error(&format!("remove {}", path.display()), e),
     }
 }
 
@@ -780,7 +824,11 @@ pub(crate) mod tests {
         let (full, temp, backup) = (dir.join("a.md"), dir.join("a.md.1.tmp"), dir.join("a.md.1.bak"));
         fs::write(&full, "original").unwrap();
         fs::write(&temp, "new").unwrap();
-        let ops = FileOps { replace: replace_moves_original_then_fails, rename: rename_refusing_temp };
+        let ops = FileOps {
+            replace: replace_moves_original_then_fails,
+            rename: rename_refusing_temp,
+            exists: Path::try_exists,
+        };
         assert!(swap_into_place(&full, &temp, &backup, &ops).is_err());
         assert_eq!(fs::read_to_string(&full).unwrap(), "original");
         assert!(!backup.exists());
@@ -794,10 +842,114 @@ pub(crate) mod tests {
         let (full, temp, backup) = (dir.join("a.md"), dir.join("a.md.1.tmp"), dir.join("a.md.1.bak"));
         fs::write(&full, "original").unwrap();
         fs::write(&temp, "new").unwrap();
-        let ops = FileOps { replace: replace_unsupported, rename: move_file };
+        let ops = FileOps { replace: replace_unsupported, rename: move_file, exists: Path::try_exists };
         swap_into_place(&full, &temp, &backup, &ops).unwrap();
         assert_eq!(fs::read_to_string(&full).unwrap(), "new");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ERROR_BAD_NETPATH: whether the path exists cannot be told.
+    fn unknown(_: &Path) -> io::Result<bool> {
+        Err(io::Error::from_raw_os_error(53))
+    }
+
+    fn target_unknown(path: &Path) -> io::Result<bool> {
+        if path.file_name().is_some_and(|n| n == "a.md") { unknown(path) } else { path.try_exists() }
+    }
+
+    fn temp_unknown(path: &Path) -> io::Result<bool> {
+        if path.extension().is_some_and(|e| e == "tmp") { unknown(path) } else { path.try_exists() }
+    }
+
+    fn rename_refusing_all(_: &Path, _: &Path, _: bool) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(32))
+    }
+
+    /// Another program writes the file right after the swap, before anything else runs.
+    fn replace_then_another_program_writes(target: &Path, replacement: &Path, backup: &Path) -> io::Result<()> {
+        replace_file(target, replacement, backup)?;
+        fs::OpenOptions::new().append(true).open(target)?.write_all(b" and theirs")
+    }
+
+    /// B3-5: not knowing whether the target exists is not "it does not": the save stops
+    /// with that error, before anything is created or swapped.
+    #[test]
+    fn a_target_that_cannot_be_looked_at_is_not_saved_over() {
+        let dir = temp_dir();
+        let path = dir.join("a.md");
+        fs::write(&path, "original").unwrap();
+        let ops = FileOps { replace: replace_file, rename: move_file, exists: target_unknown };
+        let e = save_atomic_with(&path, "new", &DocumentFormat::default(), &ops).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(53), "{e}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "something was left next to it");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B3-5: ReplaceFile moved the original aside and failed, and neither the target nor
+    /// the backup can be looked at. The original must be put back (a rename that never
+    /// overwrites, so trying is safe), not left under the backup name unmentioned.
+    #[test]
+    fn an_original_moved_aside_is_put_back_when_nothing_can_be_looked_at() {
+        let dir = temp_dir();
+        let (full, temp, backup) = (dir.join("a.md"), dir.join("a.md.1.tmp"), dir.join("a.md.1.bak"));
+        fs::write(&full, "original").unwrap();
+        fs::write(&temp, "new").unwrap();
+        let ops = FileOps { replace: replace_moves_original_then_fails, rename: rename_refusing_temp, exists: unknown };
+        assert!(swap_into_place(&full, &temp, &backup, &ops).is_err());
+        assert_eq!(fs::read_to_string(&full).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&temp).unwrap(), "new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B3-5: the target is gone and the temp file cannot be looked at. It may be the only
+    /// copy of the document on disk: it is kept, and the error says where it is.
+    #[test]
+    fn a_temp_file_that_cannot_be_looked_at_is_kept_while_the_target_is_gone() {
+        let dir = temp_dir();
+        let path = dir.join("a.md");
+        fs::write(&path, "original").unwrap();
+        let ops =
+            FileOps { replace: replace_moves_original_then_fails, rename: rename_refusing_all, exists: temp_unknown };
+        let e = save_atomic_with(&path, "new", &DocumentFormat::default(), &ops).unwrap_err();
+        let left: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        let temp = left.iter().find(|p| p.extension().is_some_and(|x| x == "tmp")).expect("the temp file was removed");
+        assert_eq!(fs::read_to_string(temp).unwrap(), "new");
+        assert!(e.to_string().contains(&temp.display().to_string()), "{e}");
+        let backup = left.iter().find(|p| p.extension().is_some_and(|x| x == "bak")).expect("the original");
+        assert_eq!(fs::read_to_string(backup).unwrap(), "original");
+        assert!(e.to_string().contains(&backup.display().to_string()), "{e}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B2-2: the stamp a save returns is of the version it wrote — on every way the file
+    /// gets there — so the external-change check compares the disk with exactly that.
+    #[test]
+    fn a_save_returns_the_stamp_of_what_it_wrote() {
+        let dir = temp_dir();
+        let path = dir.join("a.md");
+        // New file, ReplaceFile, and the MoveFileEx fallback.
+        let created = save_atomic(&path, "one", &DocumentFormat::default()).unwrap().expect("a stamp");
+        assert_eq!(check_disk(&path, created), DiskChange::Unchanged);
+        let replaced = save_atomic(&path, "two!", &DocumentFormat::default()).unwrap().expect("a stamp");
+        assert_eq!(check_disk(&path, replaced), DiskChange::Unchanged);
+        let ops = FileOps { replace: replace_unsupported, rename: move_file, exists: Path::try_exists };
+        let moved = save_atomic_with(&path, "three", &DocumentFormat::default(), &ops).unwrap().expect("a stamp");
+        assert_eq!(check_disk(&path, moved), DiskChange::Unchanged);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B2-2: another program writing between the swap and the stamp must not have its
+    /// version taken for ours (the next save would overwrite it without asking).
+    #[test]
+    fn a_write_right_after_the_save_is_not_taken_for_ours() {
+        let dir = temp_dir();
+        let path = dir.join("a.md");
+        fs::write(&path, "original").unwrap();
+        let ops = FileOps { replace: replace_then_another_program_writes, rename: move_file, exists: Path::try_exists };
+        let ours = save_atomic_with(&path, "new", &DocumentFormat::default(), &ops).unwrap().expect("a stamp");
+        assert!(matches!(check_disk(&path, ours), DiskChange::Modified(_)), "their write went unnoticed");
         fs::remove_dir_all(&dir).unwrap();
     }
 
