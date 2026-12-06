@@ -9,11 +9,12 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DrawTextW, EndPaint, GetDC,
-    HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, GetDC,
+    HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,7 +36,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::dialogs::{self, DiscardChoice, ProjectPage};
 use crate::document::{self, DiskChange, DocumentFormat, FileStamp, OpenedDocument, ReadError};
-use crate::editor::Editor;
+use crate::editor::{Editor, OwnChange};
 use crate::goto_dialog;
 use crate::line_endings;
 use crate::log;
@@ -116,6 +117,52 @@ fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Resul
         .spawn(f)
         .map(|_| ())
         .inspect_err(|e| log::error(&format!("spawn {name}"), e))
+}
+
+/// A worker's body: `work`'s result is sent through `tx`, then `doorbell` rings. A result
+/// is sent however the body ends — should `work` panic, `fallback()` (the panic hook has
+/// already recorded what and where; `context` says whose worker it was) — because the
+/// result is the only thing that tells the UI thread the worker is done (the disk check's
+/// `running`, the folder probe's `probing`): without one it would wait for good, and
+/// nobody would know. Sending is `Delivery`'s drop, so no early exit or panic can skip it.
+fn deliver<T>(
+    context: &str,
+    tx: &Sender<T>,
+    fallback: impl FnOnce() -> T,
+    work: impl FnOnce() -> T,
+    doorbell: impl FnOnce(),
+) {
+    let mut delivery = Delivery { context, tx, result: None, fallback: Some(fallback), doorbell: Some(doorbell) };
+    delivery.result = Some(work());
+}
+
+/// Sends a worker's result when dropped (see `deliver`).
+struct Delivery<'a, T, G: FnOnce() -> T, F: FnOnce()> {
+    context: &'a str,
+    tx: &'a Sender<T>,
+    /// `None` until the work has answered: dropped without one, it panicked.
+    result: Option<T>,
+    fallback: Option<G>,
+    doorbell: Option<F>,
+}
+
+impl<T, G: FnOnce() -> T, F: FnOnce()> Drop for Delivery<'_, T, G, F> {
+    fn drop(&mut self) {
+        let result = match self.result.take() {
+            Some(result) => Some(result),
+            None => {
+                log::error(self.context, "the worker ended without a result; sending the fallback");
+                self.fallback.take().map(|fallback| fallback())
+            }
+        };
+        let Some(result) = result else { return };
+        if self.tx.send(result).is_err() {
+            return; // The app is gone.
+        }
+        if let Some(doorbell) = self.doorbell.take() {
+            doorbell();
+        }
+    }
 }
 
 const ZOOM_STEP: i32 = 10;
@@ -371,7 +418,9 @@ pub struct State {
     code_blocks: Vec<String>,
     copy_token: u64,
     lines: usize,
-    chars: usize,
+    /// The text's length in UTF-16 units (`\r` breaks included, a surrogate pair as 2):
+    /// what the footer's 文字 shows, as the spec says — not a count of characters.
+    utf16_units: usize,
     scroll_ratio: f64,
     layout: Layout,
     installed_fonts: Vec<String>,
@@ -635,6 +684,45 @@ mod doc_state {
 
 use doc_state::DocState;
 
+/// The window's handles. A module of its own so that `Cell::set` is out of reach: `ui` is
+/// written back only through `update` (`App::update_ui`), never as a get/set pair between
+/// which a re-entrant call could change a field that the `set` then overwrites.
+mod ui_cell {
+    use std::cell::Cell;
+
+    use super::Ui;
+
+    #[derive(Default)]
+    pub(super) struct UiCell(Cell<Ui>);
+
+    impl UiCell {
+        pub(super) fn get(&self) -> Ui {
+            self.0.get()
+        }
+
+        /// `f` gets the current value, and what it leaves is the new one.
+        pub(super) fn update(&self, f: impl FnOnce(&mut Ui)) {
+            let mut ui = self.0.get();
+            f(&mut ui);
+            self.0.set(ui);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::UiCell;
+
+        #[test]
+        fn an_update_keeps_what_it_does_not_change() {
+            let cell = UiCell::default();
+            cell.update(|ui| ui.dpi = 144);
+            cell.update(|ui| ui.fonts = Default::default());
+            assert_eq!(cell.get().dpi, 144);
+        }
+    }
+}
+use ui_cell::UiCell;
+
 mod find;
 use find::FindState;
 
@@ -703,26 +791,8 @@ impl Drop for ModalScope<'_> {
     }
 }
 
-/// `App::suppress_dirty` set until dropped, then put back as it was (so it nests).
-struct SuppressDirty<'a> {
-    flag: &'a Cell<bool>,
-    before: bool,
-}
-
-impl<'a> SuppressDirty<'a> {
-    fn set(flag: &'a Cell<bool>) -> Self {
-        SuppressDirty { flag, before: flag.replace(true) }
-    }
-}
-
-impl Drop for SuppressDirty<'_> {
-    fn drop(&mut self) {
-        self.flag.set(self.before);
-    }
-}
-
 pub struct App {
-    ui: Cell<Ui>,
+    ui: UiCell,
     /// The fonts whose handles `ui.fonts` holds; `None` until the window is built.
     fonts: Cell<Option<FontOwners>>,
     /// The current theme's colors. A `Cell`, not part of `state`: `main_proc` reads it for
@@ -783,7 +853,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
     theme::set_app_dark_mode(dark);
 
     let app = Rc::new(App {
-        ui: Cell::new(Ui::default()),
+        ui: UiCell::default(),
         fonts: Cell::new(None),
         palette: Cell::new(Palette::new(dark)),
         state: RefCell::new(State {
@@ -795,7 +865,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             code_blocks: Vec::new(),
             copy_token: 0,
             lines: 1,
-            chars: 0,
+            utf16_units: 0,
             scroll_ratio: 0.0,
             layout: Layout::default(),
             installed_fonts,
@@ -810,7 +880,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         wheel_accum: Cell::new(0),
         render_pending: Cell::new(false),
         scroll_timer_on: Cell::new(false),
-        find: FindState::default(),
+        find: FindState::leaked_for_app_lifetime(),
         recent: RecentState::default(),
         disk_check: DiskCheckState::default(),
         dropped: RefCell::new(None),
@@ -891,6 +961,45 @@ fn file_error_message(message: &str, e: &ReadError) -> String {
     format!("{message} ({e})")
 }
 
+/// The 見出しへ移動 menu's items for `entries`: (flags, id, menu text). A heading's id is
+/// its index + 1 (TrackPopupMenu returns 0 for "none chosen"); its label, plain text from
+/// `md_ops`, becomes menu text here, once (`win::menu_text`).
+fn outline_items(entries: &[md_ops::OutlineEntry]) -> Vec<(MENU_ITEM_FLAGS, usize, String)> {
+    entries
+        .iter()
+        .map(|e| match e.heading {
+            Some(i) => (MF_STRING, i + 1, win::menu_text(&e.label)),
+            None => (MF_STRING | MF_GRAYED, 0, win::menu_text(&e.label)),
+        })
+        .collect()
+}
+
+/// What had just happened to a file whose stamp could not be taken.
+#[derive(Clone, Copy)]
+enum Untracked {
+    Read,
+    Saved,
+}
+
+/// The banner for a file whose stamp could not be taken (`App::warn_if_untracked`).
+fn untracked_message(what: Untracked, path: &Path) -> String {
+    let done = match what {
+        Untracked::Read => "読み込みましたが、読み込んだ",
+        Untracked::Saved => "保存しましたが、保存した",
+    };
+    format!(
+        "{done}ファイルの更新日時とサイズを記録できませんでした: {}  次に開くか保存するまで、別のアプリによる変更を検知できません。",
+        path.display()
+    )
+}
+
+/// A dropped file that will not be opened: recorded, and the user hears it (`beep`)
+/// rather than dropping it and seeing nothing happen.
+fn refuse_drop(why: impl std::fmt::Display) {
+    log::error("FileDrop", why);
+    beep();
+}
+
 /// The "can't do that now" answer to a click or a key.
 fn beep() {
     unsafe {
@@ -919,14 +1028,12 @@ impl App {
         self.ui.get().hwnd
     }
 
-    /// The only way `ui` changes after the window is built. `f` gets the current value
-    /// and nothing can run between the read and the write back, so a field another path
+    /// The only way `ui` changes (`UiCell` has no other). `f` gets the current value and
+    /// nothing can run between the read and the write back, so a field another path
     /// changed in the meantime (the find dialog's handle, cleared by FR_DIALOGTERM) is
     /// never overwritten with a stale copy. `f` must not call into `App` or Win32.
     fn update_ui(&self, f: impl FnOnce(&mut Ui)) {
-        let mut ui = self.ui.get();
-        f(&mut ui);
-        self.ui.set(ui);
+        self.ui.update(f);
     }
 
     pub fn main_hwnd(&self) -> HWND {
@@ -1066,7 +1173,7 @@ impl App {
 
             self.find.init();
 
-            self.ui.set(Ui {
+            let built = Ui {
                 hwnd,
                 editor: editor.hwnd(),
                 tooltip,
@@ -1076,7 +1183,8 @@ impl App {
                 accel,
                 dpi,
                 fonts: Fonts::default(),
-            });
+            };
+            self.update_ui(|ui| *ui = built);
             self.create_fonts();
             // `reapply_display` minus the render: there is no preview yet, and the first
             // render follows the document's load.
@@ -1244,8 +1352,8 @@ impl App {
                 self.palette.get().editor_text,
             )
         };
-        let _suppress = self.suppress_dirty();
-        self.editor().set_font(&face, size, color);
+        let own = self.suppress_dirty();
+        self.editor().set_font(&own, &face, size, color);
     }
 
     fn layout(&self) {
@@ -1318,12 +1426,18 @@ impl App {
         let s = |v: i32| scale(v, ui.dpi);
         let mut rc = self.error_text_rect(width);
         let mut buf: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let hdc = GetDC(Some(ui.hwnd));
-            let old = SelectObject(hdc, HGDIOBJ(ui.fonts.ui.0));
-            DrawTextW(hdc, &mut buf, &mut rc, DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT);
-            SelectObject(hdc, old);
-            ReleaseDC(Some(ui.hwnd), hdc);
+        let hdc = unsafe { GetDC(Some(ui.hwnd)) };
+        if hdc.is_invalid() {
+            // Unmeasured, the banner gets its minimum height: some of the text may be cut.
+            log::error("GetDC", "no DC to measure the error banner");
+        } else {
+            let font = win::select_font(hdc, ui.fonts.ui, "error banner measure");
+            let flags = DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT;
+            if win::draw_text(hdc, &mut buf, &mut rc, flags, "error banner measure") == 0 {
+                rc.bottom = rc.top;
+            }
+            drop(font);
+            unsafe { ReleaseDC(Some(ui.hwnd), hdc) };
         }
         (win::height(&rc) + s(24)).max(s(48))
     }
@@ -1341,78 +1455,81 @@ impl App {
                 (!st.errors.is_empty()).then(|| st.errors.join("\n")),
                 [
                     format!("行: {}", group_thousands(st.lines)),
-                    format!("文字: {}", group_thousands(st.chars)),
+                    format!("文字: {}", group_thousands(st.utf16_units)),
                     format!("ズーム: {}%", st.zoom),
                 ],
             )
         };
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(ui.hwnd, &mut ps);
-            SetBkMode(hdc, TRANSPARENT);
+        // Fonts are selected through `win::select_font` (one that cannot be leaves the text
+        // in the DC's own font), and every guard is dropped before `EndPaint`.
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = unsafe { BeginPaint(ui.hwnd, &mut ps) };
+        unsafe { SetBkMode(hdc, TRANSPARENT) };
 
-            // Toolbar + its bottom border + the separator before the buttons.
-            fill(hdc, &layout.toolbar, palette.window_bg);
-            let border = RECT { top: layout.toolbar.bottom - 1, ..layout.toolbar };
-            fill(hdc, &border, palette.divider);
-            let sep_h = s(20);
-            let sep_top = (layout.toolbar.bottom - sep_h) / 2;
-            fill(hdc, &RECT { left: s(8), top: sep_top, right: s(8) + s(1), bottom: sep_top + sep_h }, palette.divider);
+        // Toolbar + its bottom border + the separator before the buttons.
+        fill(hdc, &layout.toolbar, palette.window_bg);
+        let border = RECT { top: layout.toolbar.bottom - 1, ..layout.toolbar };
+        fill(hdc, &border, palette.divider);
+        let sep_h = s(20);
+        let sep_top = (layout.toolbar.bottom - sep_h) / 2;
+        fill(hdc, &RECT { left: s(8), top: sep_top, right: s(8) + s(1), bottom: sep_top + sep_h }, palette.divider);
 
-            if let Some(text) = error {
-                fill(hdc, &layout.error, palette.error_bg);
-                let old = SelectObject(hdc, HGDIOBJ(ui.fonts.icon.0));
-                SetTextColor(hdc, palette.error_icon);
+        if let Some(text) = error {
+            fill(hdc, &layout.error, palette.error_bg);
+            {
+                let _font = win::select_font(hdc, ui.fonts.icon, "error banner icon");
+                unsafe { SetTextColor(hdc, palette.error_icon) };
                 let mut icon = "\u{EA39}".encode_utf16().collect::<Vec<_>>();
                 let mut icon_rc =
                     RECT { left: s(12), top: layout.error.top, right: s(40), bottom: layout.error.bottom };
-                DrawTextW(hdc, &mut icon, &mut icon_rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-                SelectObject(hdc, HGDIOBJ(ui.fonts.ui.0));
-                SetTextColor(hdc, palette.text);
-                let mut rc = self.error_text_rect(layout.error.right);
-                let mut buf: Vec<u16> = text.encode_utf16().collect();
-                let mut measure = rc;
-                DrawTextW(
-                    hdc,
-                    &mut buf,
-                    &mut measure,
-                    DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
-                );
-                let text_h = win::height(&measure);
-                rc.top = layout.error.top + (win::height(&layout.error) - text_h) / 2;
-                rc.bottom = rc.top + text_h;
-                DrawTextW(hdc, &mut buf, &mut rc, DT_WORDBREAK | DT_NOPREFIX);
-                SelectObject(hdc, old);
+                let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+                win::draw_text(hdc, &mut icon, &mut icon_rc, flags, "error banner icon");
             }
+            let _font = win::select_font(hdc, ui.fonts.ui, "error banner");
+            unsafe { SetTextColor(hdc, palette.text) };
+            let mut rc = self.error_text_rect(layout.error.right);
+            let mut buf: Vec<u16> = text.encode_utf16().collect();
+            let mut measure = rc;
+            let flags = DT_WORDBREAK | DT_NOPREFIX;
+            // Unmeasured (0), the text gets the whole banner rather than none of it.
+            let text_h = match win::draw_text(hdc, &mut buf, &mut measure, flags | DT_CALCRECT, "error banner") {
+                0 => win::height(&layout.error),
+                _ => win::height(&measure),
+            };
+            rc.top = layout.error.top + (win::height(&layout.error) - text_h) / 2;
+            rc.bottom = rc.top + text_h;
+            win::draw_text(hdc, &mut buf, &mut rc, flags, "error banner");
+        }
 
-            fill(hdc, &layout.divider, palette.divider);
-            // Under the WebView until it exists (and if it never does).
-            fill(hdc, &layout.preview, palette.editor_bg);
+        fill(hdc, &layout.divider, palette.divider);
+        // Under the WebView until it exists (and if it never does).
+        fill(hdc, &layout.preview, palette.editor_bg);
 
-            fill(hdc, &layout.footer, palette.footer_bg);
-            fill(hdc, &RECT { bottom: layout.footer.top + 1, ..layout.footer }, palette.divider);
-            let old = SelectObject(hdc, HGDIOBJ(ui.fonts.ui.0));
-            SetTextColor(hdc, palette.text);
+        fill(hdc, &layout.footer, palette.footer_bg);
+        fill(hdc, &RECT { bottom: layout.footer.top + 1, ..layout.footer }, palette.divider);
+        {
+            let _font = win::select_font(hdc, ui.fonts.ui, "footer");
+            unsafe { SetTextColor(hdc, palette.text) };
             let mut x = s(12);
             for t in footer_texts {
                 let mut buf: Vec<u16> = t.encode_utf16().collect();
                 let mut measure = RECT::default();
-                DrawTextW(
-                    hdc,
-                    &mut buf,
-                    &mut measure,
-                    DT_SINGLELINE | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
-                );
+                // Unmeasured (0), the item still gets a place of its own.
+                if win::draw_text(hdc, &mut buf, &mut measure, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT, "footer") == 0
+                {
+                    measure = RECT { right: s(120), ..RECT::default() };
+                }
                 let mut rc = RECT {
                     left: x,
                     top: layout.footer.top + 1,
                     right: x + win::width(&measure),
                     bottom: layout.footer.bottom,
                 };
-                DrawTextW(hdc, &mut buf, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+                win::draw_text(hdc, &mut buf, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX, "footer");
                 x = rc.right + s(16);
             }
-            SelectObject(hdc, old);
+        }
+        unsafe {
             let _ = EndPaint(ui.hwnd, &ps);
         }
     }
@@ -1445,25 +1562,28 @@ impl App {
         unsafe {
             SetBkMode(dis.hDC, TRANSPARENT);
             SetTextColor(dis.hDC, palette.text);
-            let font = match font {
-                ButtonFont::Icon => ui.fonts.icon,
-                ButtonFont::Bold => ui.fonts.bold,
-                ButtonFont::Normal => ui.fonts.ui,
-            };
-            let old = SelectObject(dis.hDC, HGDIOBJ(font.0));
+        }
+        let font = match font {
+            ButtonFont::Icon => ui.fonts.icon,
+            ButtonFont::Bold => ui.fonts.bold,
+            ButtonFont::Normal => ui.fonts.ui,
+        };
+        {
+            let _font = win::select_font(dis.hDC, font, "toolbar button");
             let mut rc = dis.rcItem;
             if dropdown {
                 rc.right -= s(12);
             }
             let mut buf: Vec<u16> = label.encode_utf16().collect();
-            DrawTextW(dis.hDC, &mut buf, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-            if dropdown {
-                SelectObject(dis.hDC, HGDIOBJ(ui.fonts.icon_small.0));
-                let mut chevron: Vec<u16> = "\u{E70D}".encode_utf16().collect();
-                let mut crc = RECT { left: dis.rcItem.right - s(16), right: dis.rcItem.right - s(2), ..dis.rcItem };
-                DrawTextW(dis.hDC, &mut chevron, &mut crc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-            }
-            SelectObject(dis.hDC, old);
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX;
+            win::draw_text(dis.hDC, &mut buf, &mut rc, flags, "toolbar button");
+        }
+        if dropdown {
+            let _font = win::select_font(dis.hDC, ui.fonts.icon_small, "toolbar chevron");
+            let mut chevron: Vec<u16> = "\u{E70D}".encode_utf16().collect();
+            let mut crc = RECT { left: dis.rcItem.right - s(16), right: dis.rcItem.right - s(2), ..dis.rcItem };
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+            win::draw_text(dis.hDC, &mut chevron, &mut crc, flags, "toolbar chevron");
         }
     }
 
@@ -1560,7 +1680,7 @@ impl App {
         {
             let mut st = self.state.borrow_mut();
             st.lines = line_endings::count_lines(&text);
-            st.chars = text.len();
+            st.utf16_units = text.len();
             st.html = Rc::new(rendered.html);
             st.code_blocks = rendered.code_blocks;
             st.copy_token = copy_token;
@@ -1613,8 +1733,9 @@ impl App {
     }
 
     /// Changes the editor makes until the guard drops are the app's own, not the user's.
-    fn suppress_dirty(&self) -> SuppressDirty<'_> {
-        SuppressDirty::set(&self.suppress_dirty)
+    /// The editor's calls that send `EN_CHANGE` take this scope (`editor::OwnChange`).
+    fn suppress_dirty(&self) -> OwnChange<'_> {
+        OwnChange::begin(&self.suppress_dirty)
     }
 
     /// Makes `content` the document's text and `file` (path, format, stamp) its file, clean
@@ -1634,11 +1755,12 @@ impl App {
         // Kept to put back if the new text does not go in whole. The undo history and the
         // scroll position cannot be put back; the text, the selection and dirty can.
         let previous = editor.text_and_selection();
-        let result = editor.set_text(content);
+        let result = editor.set_text(&suppress, content);
         let restored = result.is_err()
             && match previous {
                 Ok((previous, start, len)) => {
-                    let back = editor.set_units(&previous).inspect_err(|e| log::error("load_document restore", e));
+                    let back =
+                        editor.set_units(&suppress, &previous).inspect_err(|e| log::error("load_document restore", e));
                     if back.is_ok() {
                         editor.set_selection(start, len);
                         editor.scroll_caret();
@@ -1902,21 +2024,20 @@ impl App {
     /// A file dropped on the window. Opened later, from `WM_APP_OPEN_DROPPED`: an editor
     /// drop arrives from inside the dragging program's drag loop, which must not wait on
     /// the discard prompt. A drop while a modal of ours is up is refused, not deferred —
-    /// the user can drop it again once the dialog is gone.
+    /// the user can drop it again once the dialog is gone. Every refusal goes through
+    /// `refuse_drop`, so the user hears it, as for any other refused click or key.
     fn on_file_dropped(&self, path: Option<PathBuf>) {
         let Some(path) = path else {
-            log::error("FileDrop", "could not read the dropped file's name");
-            return;
+            return refuse_drop("could not read the dropped file's name");
         };
         if self.busy.get() {
-            log::error("FileDrop", format!("ignored a drop while a dialog is open: {}", path.display()));
-            return;
+            return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
         }
         *self.dropped.borrow_mut() = Some(path);
         unsafe {
             if let Err(e) = PostMessageW(Some(self.hwnd()), WM_APP_OPEN_DROPPED, WPARAM(0), LPARAM(0)) {
-                log::error("FileDrop PostMessage", &e);
                 self.dropped.borrow_mut().take();
+                refuse_drop(format!("PostMessage: {e}"));
             }
         }
     }
@@ -1929,8 +2050,7 @@ impl App {
             return;
         }
         let Some(modal) = self.modal() else {
-            log::error("FileDrop", format!("ignored a drop while a dialog is open: {}", path.display()));
-            return;
+            return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
         };
         self.open_path(&modal, &path);
     }
@@ -1950,7 +2070,22 @@ impl App {
     /// can never describe different files.
     fn apply_opened(&self, doc: OpenedDocument, context: &str, message: &str) {
         if self.load_document(&doc.content, (Some(doc.path.clone()), doc.format, doc.stamp), context, message) {
+            self.warn_if_untracked(Untracked::Read, &doc.path, doc.stamp);
             self.record_recent_folder(&doc.path);
+        }
+    }
+
+    /// The document is now `path`, recorded at `stamp`. Without a stamp, neither the
+    /// external-change check nor the overwrite check before saving has anything to compare
+    /// with, for this document, until it is next read or saved: a protection the user
+    /// relies on must not go away silently, whichever way the file came in.
+    fn warn_if_untracked(&self, what: Untracked, path: &Path, stamp: Option<FileStamp>) {
+        if stamp.is_none() {
+            let context = match what {
+                Untracked::Read => "Read stamp",
+                Untracked::Saved => "Save stamp",
+            };
+            self.report_error(context, &untracked_message(what, path), None);
         }
     }
 
@@ -2052,21 +2187,12 @@ impl App {
 
     /// After a successful write to `path` in `format`: the document is that file (a save
     /// as switches to it; a save names the same one again), clean, and what is on disk
-    /// is now ours — the version `save_atomic` stamped as it wrote it.
-    ///
-    /// Without that stamp, neither the external-change check nor the overwrite check
-    /// before saving has anything to compare with, for this document, until it is next
-    /// read or saved. A protection the user relies on must not go away silently.
+    /// is now ours — the version `save_atomic` stamped as it wrote it (without one, the
+    /// user is told: `warn_if_untracked`).
     fn record_saved(&self, path: &Path, format: DocumentFormat, stamp: Option<FileStamp>) {
         self.state.borrow_mut().doc.set_document(Some(path.to_path_buf()), format, stamp);
         self.mark_clean();
-        if stamp.is_none() {
-            self.report_error(
-                "Save stamp",
-                &format!("保存しましたが、保存したファイルの更新日時とサイズを記録できませんでした: {}  次に開くか保存するまで、別のアプリによる変更を検知できません。", path.display()),
-                None,
-            );
-        }
+        self.warn_if_untracked(Untracked::Saved, path, stamp);
     }
 
     // ---- external changes: `disk_check` ---------------------------------------------
@@ -2193,12 +2319,10 @@ impl App {
         let Ok(text) = editor.text().inspect_err(|e| log::error("show_outline", e)) else { return };
         let headings = md_ops::headings(&text);
         let entries = md_ops::outline_entries(&headings, md_ops::OUTLINE_MENU_MAX);
-        // A heading's menu id is its index + 1: TrackPopupMenu returns 0 for "none chosen".
-        let items = entries.iter().map(|e| match e.heading {
-            Some(i) => (MF_STRING, i + 1, e.label.as_str()),
-            None => (MF_STRING | MF_GRAYED, 0, e.label.as_str()),
-        });
-        let Some(menu) = self.popup_menu(items) else { return };
+        let items = outline_items(&entries);
+        let Some(menu) = self.popup_menu(items.iter().map(|(flags, id, label)| (*flags, *id, label.as_str()))) else {
+            return;
+        };
         let cmd = unsafe {
             let mut origin = POINT::default();
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(editor.hwnd(), &mut origin);
@@ -2257,43 +2381,52 @@ impl App {
         Some(menu)
     }
 
-    /// The toolbar button's menu. Returns the chosen command, which the caller runs while
-    /// still inside the scope, before what waited on the menu is delivered.
-    fn show_dropdown(&self, _modal: &ModalScope, button_id: u16) -> Option<u16> {
-        let ui = self.ui.get();
-        let index = TOOL_BUTTONS.iter().position(|b| b.id == button_id)?;
-        let button = ui.buttons[index];
-        let items: &[(u16, &str)] = if button_id == ID_HEADING {
-            &[(ID_H1, "見出し1\t# 見出し"), (ID_H2, "見出し2\t## 見出し"), (ID_H3, "見出し3\t### 見出し")]
-        } else {
-            &[
-                (ID_QUOTE, "引用\t> 引用文"),
-                (ID_RULE, "水平線\t---"),
-                (ID_IMAGE, "画像\t![代替テキスト](URL)"),
-                (ID_TABLE, "テーブル"),
-                (ID_STRIKE, "取り消し線\t~~取り消し線~~"),
-                (ID_CODE_BLOCK, "コードブロック\t```"),
-                (ID_TASK, "タスクリスト\t- [ ] タスク"),
-            ]
+    /// The toolbar button's menu, and the command chosen from it, run here: inside the
+    /// scope (this method holds `&ModalScope`, so the scope cannot end before the command
+    /// has run), before what waited on the menu is delivered — a probe result delivered
+    /// first could open another file, and 見出し1 would then land on that file. Every
+    /// item is a command without modal UI (one that had it would be refused, with a beep).
+    fn run_dropdown(&self, _modal: &ModalScope, button_id: u16) {
+        let choice = || -> Option<u16> {
+            let ui = self.ui.get();
+            let index = TOOL_BUTTONS.iter().position(|b| b.id == button_id)?;
+            let button = ui.buttons[index];
+            let items: &[(u16, &str)] = if button_id == ID_HEADING {
+                &[(ID_H1, "見出し1\t# 見出し"), (ID_H2, "見出し2\t## 見出し"), (ID_H3, "見出し3\t### 見出し")]
+            } else {
+                &[
+                    (ID_QUOTE, "引用\t> 引用文"),
+                    (ID_RULE, "水平線\t---"),
+                    (ID_IMAGE, "画像\t![代替テキスト](URL)"),
+                    (ID_TABLE, "テーブル"),
+                    (ID_STRIKE, "取り消し線\t~~取り消し線~~"),
+                    (ID_CODE_BLOCK, "コードブロック\t```"),
+                    (ID_TASK, "タスクリスト\t- [ ] タスク"),
+                ]
+            };
+            let menu = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text)))?;
+            let cmd = unsafe {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(button, &mut rc);
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                    rc.left,
+                    rc.bottom,
+                    None,
+                    ui.hwnd,
+                    None,
+                );
+                let _ = DestroyMenu(menu);
+                cmd.0
+            };
+            // TrackPopupMenu answers 0 for "none chosen"; the ids are this menu's own u16s.
+            u16::try_from(cmd).ok().filter(|&c| c != 0)
         };
-        let menu = self.popup_menu(items.iter().map(|(id, text)| (MF_STRING, *id as usize, *text)))?;
-        let cmd = unsafe {
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(button, &mut rc);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                rc.left,
-                rc.bottom,
-                None,
-                ui.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0
-        };
-        // TrackPopupMenu answers 0 for "none chosen"; the ids are this menu's own u16s.
-        u16::try_from(cmd).ok().filter(|&c| c != 0)
+        match choice() {
+            Some(cmd) => self.command(cmd),
+            None => self.editor().focus(),
+        }
     }
 
     // ---- help ------------------------------------------------------------------------
@@ -2417,14 +2550,7 @@ impl App {
     /// inside the menu's scope, before what waited on it is delivered.
     fn dropdown_command(&self, id: u16) {
         let Some(modal) = self.modal_or_beep() else { return };
-        // The chosen command runs inside the scope, before what arrived while the menu
-        // was up is delivered as `modal` ends: a probe result delivered first could open
-        // another file, and 見出し1 would then land on that file. Every item is a
-        // command without modal UI (one that had it would be refused here, with a beep).
-        match self.show_dropdown(&modal, id) {
-            Some(cmd) => self.command(cmd),
-            None => self.editor().focus(),
-        }
+        self.run_dropdown(&modal, id);
     }
 
     /// The system's UI fonts changed (設定 → アクセシビリティ → テキストのサイズ, or the
@@ -2779,7 +2905,7 @@ unsafe extern "system" fn button_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{Busy, ModalScope, SuppressDirty, push_banner_message};
+    use super::{Busy, ModalScope, push_banner_message};
     use std::cell::Cell;
 
     /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
@@ -2864,18 +2990,6 @@ mod tests {
         assert_eq!((flag.get(), runs.get()), (false, 0));
     }
 
-    /// The toolbar menu's choice runs inside its scope, before what waited on the menu
-    /// is delivered (a delivered probe result can open another file under the choice).
-    #[test]
-    fn a_dropdown_choice_runs_before_the_scope_delivers() {
-        let source = include_str!("app.rs");
-        let start = source.find(concat!("fn dropdown_", "command(")).expect("dropdown_command");
-        let body = &source[start..];
-        let body = &body[..body[3..].find("\n    fn ").map_or(body.len(), |e| e + 3)];
-        assert!(body.contains("self.command(cmd)"), "{body}");
-        assert!(!body.contains(concat!("drop(", "modal)")), "the scope must outlive the chosen command");
-    }
-
     /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
     /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
     #[test]
@@ -2886,6 +3000,30 @@ mod tests {
         let calls = source.matches(concat!(".deliver_", "deferred()")).count();
         // `App::modal`'s follow-up and the folder-probe doorbell (no modal of its own).
         assert_eq!(calls, 2, "a new deliver_deferred() call: should it be a ModalScope instead?");
+    }
+
+    /// A file whose stamp could not be taken is named, with what did succeed, whichever
+    /// way it came in: the external-change check is off for it either way.
+    #[test]
+    fn an_untracked_file_is_reported_on_read_and_on_save() {
+        use super::{Untracked, untracked_message};
+        let path = std::path::Path::new(r"C:\d\a.md");
+        let tail = r"の更新日時とサイズを記録できませんでした: C:\d\a.md  次に開くか保存するまで、別のアプリによる変更を検知できません。";
+        assert_eq!(untracked_message(Untracked::Saved, path), format!("保存しましたが、保存したファイル{tail}"));
+        assert_eq!(untracked_message(Untracked::Read, path), format!("読み込みましたが、読み込んだファイル{tail}"));
+    }
+
+    /// A heading reaches the 見出しへ移動 menu escaped exactly once: `Q&A` shows as `Q&A`
+    /// (menu text `Q&&A`), not as `QA` (never escaped) or `Q&&A` (escaped twice).
+    #[test]
+    fn outline_labels_are_escaped_once() {
+        let text: Vec<u16> = "# Q&A\r## a\tb".encode_utf16().collect();
+        let headings = crate::md_ops::headings(&text);
+        let entries = crate::md_ops::outline_entries(&headings, crate::md_ops::OUTLINE_MENU_MAX);
+        let items = super::outline_items(&entries);
+        let labels: Vec<(usize, &str)> = items.iter().map(|(_, id, label)| (*id, label.as_str())).collect();
+        // A heading's id is its index + 1 (0 is TrackPopupMenu's "none chosen").
+        assert_eq!(labels, [(1, "Q&&A"), (2, "\u{3000}a b")]);
     }
 
     #[test]
@@ -2984,28 +3122,6 @@ mod tests {
             None?
         };
         assert_eq!(early(), None);
-        assert!(!flag.get());
-    }
-
-    /// Once the window is built, `ui` is written back only by `update_ui`, whose closure
-    /// leaves no room for a re-entrant call between the read and the write. The other
-    /// write is `create_window`'s first one.
-    #[test]
-    fn ui_is_written_back_only_by_update_ui() {
-        let writes = all_sources().matches(concat!(".ui", ".set(")).count();
-        assert_eq!(writes, 2, "write `ui` through `App::update_ui`, not a get/set pair");
-    }
-
-    #[test]
-    fn suppress_dirty_nests() {
-        let flag = Cell::new(false);
-        let outer = SuppressDirty::set(&flag);
-        {
-            let _inner = SuppressDirty::set(&flag);
-            assert!(flag.get());
-        }
-        assert!(flag.get(), "the inner guard leaves the outer one in force");
-        drop(outer);
         assert!(!flag.get());
     }
 }

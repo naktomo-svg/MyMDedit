@@ -709,7 +709,9 @@ pub struct OutlineEntry {
     pub label: String,
 }
 
-/// The 見出しへ移動 menu's lines for `headings`, at most `max` of them headings.
+/// The 見出しへ移動 menu's lines for `headings`, at most `max` of them headings. The
+/// labels are plain text, not yet menu text (that is `win::menu_text`, applied once by
+/// the menu).
 pub fn outline_entries(headings: &[Heading], max: usize) -> Vec<OutlineEntry> {
     if headings.is_empty() {
         return vec![OutlineEntry { heading: None, label: "見出しがありません".to_string() }];
@@ -719,9 +721,9 @@ pub fn outline_entries(headings: &[Heading], max: usize) -> Vec<OutlineEntry> {
         .take(max)
         .enumerate()
         .map(|(i, h)| {
+            // As written: `&` and tabs are made menu text where the menu is built
+            // (`win::menu_text`), so they are escaped exactly once.
             let title = if h.title.is_empty() { "(空の見出し)" } else { &h.title };
-            // `&` would become a mnemonic and a tab would start the shortcut column.
-            let title = title.replace('&', "&&").replace('\t', " ");
             OutlineEntry { heading: Some(i), label: format!("{}{title}", "\u{3000}".repeat(h.level - 1)) }
         })
         .collect();
@@ -1278,7 +1280,9 @@ mod tests {
 
         let e = outline_entries(&[h(1, "A&B"), h(3, ""), h(2, "x\ty")], OUTLINE_MENU_MAX);
         let labels: Vec<_> = e.iter().map(|e| (e.heading, e.label.as_str())).collect();
-        assert_eq!(labels, [(Some(0), "A&&B"), (Some(1), "\u{3000}\u{3000}(空の見出し)"), (Some(2), "\u{3000}x y")]);
+        // The titles as written: making them menu text (`&`, tabs) is the menu's job
+        // (`win::menu_text`), done once there.
+        assert_eq!(labels, [(Some(0), "A&B"), (Some(1), "\u{3000}\u{3000}(空の見出し)"), (Some(2), "\u{3000}x\ty")]);
 
         // Past the cap: the first `max` headings, then a line saying how many are left out.
         let many: Vec<_> = (0..5).map(|i| h(1, &i.to_string())).collect();
