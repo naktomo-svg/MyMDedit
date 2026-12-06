@@ -959,6 +959,13 @@ fn untracked_message(what: Untracked, path: &Path) -> String {
     )
 }
 
+/// A dropped file that will not be opened: recorded, and the user hears it (`beep`)
+/// rather than dropping it and seeing nothing happen.
+fn refuse_drop(why: impl std::fmt::Display) {
+    log::error("FileDrop", why);
+    beep();
+}
+
 /// The "can't do that now" answer to a click or a key.
 fn beep() {
     unsafe {
@@ -1982,21 +1989,20 @@ impl App {
     /// A file dropped on the window. Opened later, from `WM_APP_OPEN_DROPPED`: an editor
     /// drop arrives from inside the dragging program's drag loop, which must not wait on
     /// the discard prompt. A drop while a modal of ours is up is refused, not deferred —
-    /// the user can drop it again once the dialog is gone.
+    /// the user can drop it again once the dialog is gone. Every refusal goes through
+    /// `refuse_drop`, so the user hears it, as for any other refused click or key.
     fn on_file_dropped(&self, path: Option<PathBuf>) {
         let Some(path) = path else {
-            log::error("FileDrop", "could not read the dropped file's name");
-            return;
+            return refuse_drop("could not read the dropped file's name");
         };
         if self.busy.get() {
-            log::error("FileDrop", format!("ignored a drop while a dialog is open: {}", path.display()));
-            return;
+            return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
         }
         *self.dropped.borrow_mut() = Some(path);
         unsafe {
             if let Err(e) = PostMessageW(Some(self.hwnd()), WM_APP_OPEN_DROPPED, WPARAM(0), LPARAM(0)) {
-                log::error("FileDrop PostMessage", &e);
                 self.dropped.borrow_mut().take();
+                refuse_drop(format!("PostMessage: {e}"));
             }
         }
     }
@@ -2009,8 +2015,7 @@ impl App {
             return;
         }
         let Some(modal) = self.modal() else {
-            log::error("FileDrop", format!("ignored a drop while a dialog is open: {}", path.display()));
-            return;
+            return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
         };
         self.open_path(&modal, &path);
     }
