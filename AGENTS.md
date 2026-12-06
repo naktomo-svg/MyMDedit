@@ -17,7 +17,7 @@ cargo fmt                        # format (rustfmt.toml); run it in fuzz/ too â€
 cargo deny check                 # dependency advisories, licenses, sources (deny.toml)
 cargo about generate about.hbs -o THIRD-PARTY-NOTICES.txt   # after any dependency change (cargo install cargo-about --features cli)
 .\target\debug\MyMDedit.exe [file.md]
-.\tests\security\tools\run-all.ps1   # preview security regression: every payload, PASS/FAIL (debug build, ~5 min)
+.\tests\security\tools\run-all.ps1   # preview security regression: every payload, PASS/FAIL (debug build, ~6 min)
 cargo +nightly fuzz run <target> -- -max_total_time=<s>   # fuzz/ ; targets: render_markdown render_settings document_decode md_ops search
 ```
 
