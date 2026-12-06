@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::core::HSTRING;
@@ -23,8 +23,10 @@ pub fn error(context: &str, message: impl std::fmt::Display) {
     record_error(context);
 }
 
-/// Where error.log goes once `install_panic_hook` has started it.
-static ERROR_LOG: OnceLock<PathBuf> = OnceLock::new();
+/// error.log, once `install_panic_hook` has started it. Kept open for the app's lifetime:
+/// `error` runs on the UI thread, hundreds of times for one document at worst (blocked
+/// requests), so a line costs one write rather than a directory check and an open.
+static ERROR_LOG: OnceLock<Mutex<LogFile>> = OnceLock::new();
 
 /// `%LOCALAPPDATA%\MyMDedit\error.log`: without a debugger attached, OutputDebugString
 /// goes nowhere, and a release build would keep no record of what it swallowed.
@@ -39,19 +41,34 @@ fn error_log_line(secs: u64, context: &str) -> String {
     format!("[{secs}] ERROR {context}")
 }
 
+thread_local!(static WRITING: Cell<bool> = const { Cell::new(false) });
+
+/// Clears `WRITING` however `record_error` is left, unwinding included.
+struct WritingGuard;
+
+impl Drop for WritingGuard {
+    fn drop(&mut self) {
+        // Fails only while the thread is torn down, when it will not write again.
+        WRITING.try_with(|w| w.set(false)).ok();
+    }
+}
+
 fn record_error(context: &str) {
-    thread_local!(static WRITING: Cell<bool> = const { Cell::new(false) });
-    let Some(path) = ERROR_LOG.get() else { return };
-    // Writing error.log can fail and log that failure: that one stops at the debugger,
-    // or it would recurse. Unavailable only while the thread is torn down: skip then.
+    let Some(log) = ERROR_LOG.get() else { return };
+    // Writing error.log can fail and log that failure, and the panic hook logs through
+    // here too: a call made while this thread is already writing stops at the debugger,
+    // or it would recurse — and wait forever on the lock below, which this thread holds.
+    // Unavailable only while the thread is torn down: skip then.
     if WRITING.try_with(|w| w.replace(true)).unwrap_or(true) {
         return;
     }
-    if let Err(e) = append_line_capped(path, &error_log_line(unix_secs(), context), LOG_MAX_BYTES) {
-        error(&format!("append {}", path.display()), e);
+    let _writing = WritingGuard;
+    // Another thread holds the lock for one write at most, so a panicking thread waits
+    // that long and no more. A panic while it was held leaves the file usable: no poison.
+    let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Err(e) = log.append(&error_log_line(unix_secs(), context)) {
+        error(&format!("append {}", log.path.display()), e);
     }
-    // Fails only while the thread is torn down, when it will not write again.
-    WRITING.try_with(|w| w.set(false)).ok();
 }
 
 fn unix_secs() -> u64 {
@@ -82,19 +99,79 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 }
 
 fn append_line_capped(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    LogFile::new(path.to_path_buf(), max_bytes).append(line)
+}
+
+/// Creates `path`'s folder if needed and opens it for appending. std opens with
+/// FILE_SHARE_DELETE, so a log held open can still be rotated (by this instance or another).
+fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Rotating is housekeeping; the line is the point. A rotation that fails (the old log
-    // held open by another program, two instances panicking at once) must not cost the
-    // line, so the log just runs over its cap this time.
-    if std::fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes)
-        && let Err(e) = std::fs::rename(path, path.with_extension("old.log"))
-    {
-        error(&format!("rotate {}", path.display()), e);
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// A capped log: opened on its first line and kept open until it is rotated.
+struct LogFile {
+    path: PathBuf,
+    max_bytes: u64,
+    file: Option<std::fs::File>,
+}
+
+impl LogFile {
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        LogFile { path, max_bytes, file: None }
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{line}")
+
+    fn append(&mut self, line: &str) -> std::io::Result<()> {
+        self.append_with(line, open_append)
+    }
+
+    /// `append`, opening through `open` (the tests count the opens).
+    fn append_with(
+        &mut self,
+        line: &str,
+        mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+    ) -> std::io::Result<()> {
+        let mut file = match &mut self.file {
+            Some(f) => f,
+            None => self.file.insert(open(&self.path)?),
+        };
+        // Rotating is housekeeping; the line is the point. A rotation that fails (the old log
+        // held open by another program, two instances panicking at once) must not cost the
+        // line, so the log just runs over its cap this time. The size is read from the
+        // handle, not looked up by path.
+        if file.metadata().is_ok_and(|m| m.len() >= self.max_bytes) {
+            match std::fs::rename(&self.path, self.path.with_extension("old.log")) {
+                Ok(()) => {
+                    // Dropped before reopening: if the open fails, the next line retries it
+                    // instead of writing on into the old log.
+                    self.file = None;
+                    file = self.file.insert(open(&self.path)?);
+                }
+                Err(e) => error(&format!("rotate {}", self.path.display()), e),
+            }
+        }
+        writeln!(file, "{line}")
+    }
+}
+
+/// crash.log's line for a panic: where, when and how long the message was — never the
+/// message. A panic message can quote the document (slicing it mid-character names the
+/// character; `expect` and `assert_eq!` print the values involved), and the document must
+/// not end up in a file it was never saved to. The message goes to OutputDebugString (and
+/// the console in debug builds) only, as error.log's do.
+fn crash_log_line(
+    secs: u64,
+    location: Option<&std::panic::Location<'_>>,
+    payload: &(dyn std::any::Any + Send),
+) -> String {
+    let at = location.map_or_else(|| "<unknown>".to_owned(), ToString::to_string);
+    let length = payload.downcast_ref::<String>().map(String::len).or(payload.downcast_ref::<&str>().map(|s| s.len()));
+    match length {
+        Some(n) => format!("[{secs}] panic at {at} (message: {n} bytes)"),
+        None => format!("[{secs}] panic at {at} (message: not text)"),
+    }
 }
 
 /// Records every panic before it unwinds. Most panics here happen inside an
@@ -106,16 +183,19 @@ fn append_line_capped(path: &Path, line: &str, max_bytes: u64) -> std::io::Resul
 /// the user's log.
 pub fn install_panic_hook() {
     if let Some(path) = error_log_path() {
-        ERROR_LOG.get_or_init(|| path);
+        ERROR_LOG.get_or_init(|| Mutex::new(LogFile::new(path, LOG_MAX_BYTES)));
     }
     // Debug builds have a console: there the default hook still prints the message and,
     // with RUST_BACKTRACE set, the backtrace.
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let line = format!("[{}] panic: {info}", unix_secs());
-        error("panic", &line);
+        let secs = unix_secs();
+        // The whole message goes to the debugger only; crash.log gets its outline.
+        error("panic", format!("[{secs}] panic: {info}"));
+        // crash.log is opened afresh, with no lock: a panic is rare, and this must not
+        // wait on a log another frame of this thread may be holding.
         if let Some(path) = crash_log_path()
-            && let Err(e) = append_line(&path, &line)
+            && let Err(e) = append_line(&path, &crash_log_line(secs, info.location(), info.payload()))
         {
             error("crash.log", e);
         }
@@ -163,6 +243,68 @@ mod tests {
         super::append_line_capped(&path, &super::error_log_line(3, "c"), 16).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[3] ERROR c\n");
         assert_eq!(std::fs::read_to_string(dir.join("error.old.log")).unwrap(), "[1] ERROR a\n[2] ERROR b\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A panic slicing the document mid-character carries up to 256 bytes of it in its
+    /// message; crash.log is a file the document was never saved to.
+    #[test]
+    fn crash_log_keeps_where_and_when_never_the_message() {
+        let document = std::hint::black_box(String::from("あいう"));
+        let payload = std::panic::catch_unwind(|| document[..1].len()).unwrap_err();
+        let here = std::panic::Location::caller();
+        let line = super::crash_log_line(1_700_000_000, Some(here), &*payload);
+        assert!(!line.contains('あ'), "{line}");
+        let at = format!("[1700000000] panic at {}:{}:{} (", here.file(), here.line(), here.column());
+        assert!(line.starts_with(&at), "{line}");
+        assert!(line.ends_with(" bytes)"), "{line}");
+        let other = super::crash_log_line(1, None, &42_u32);
+        assert_eq!(other, "[1] panic at <unknown> (message: not text)");
+    }
+
+    /// error.log is written from the UI thread, once per swallowed error (a document can
+    /// raise hundreds of blocked requests): the file is opened once, not per line.
+    #[test]
+    fn error_log_is_opened_once_not_per_line() {
+        let dir = std::env::temp_dir().join(format!("mymdedit-log-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("error.log");
+        let mut log = super::LogFile::new(path.clone(), 1024);
+        let mut opens = 0;
+        for i in 0..50 {
+            log.append_with(&format!("line {i}"), |p| {
+                opens += 1;
+                super::open_append(p)
+            })
+            .unwrap();
+        }
+        assert_eq!(opens, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 50);
+        assert!(text.starts_with("line 0\n") && text.ends_with("line 49\n"));
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Rotating reopens the log once; the lines on either side land in the right file.
+    #[test]
+    fn a_kept_open_log_still_rotates() {
+        let dir = std::env::temp_dir().join(format!("mymdedit-log-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("error.log");
+        let mut log = super::LogFile::new(path.clone(), 16);
+        let mut opens = 0;
+        for line in ["[1] ERROR a", "[2] ERROR b", "[3] ERROR c", "[4] ERROR d"] {
+            log.append_with(line, |p| {
+                opens += 1;
+                super::open_append(p)
+            })
+            .unwrap();
+        }
+        assert_eq!(opens, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[3] ERROR c\n[4] ERROR d\n");
+        assert_eq!(std::fs::read_to_string(dir.join("error.old.log")).unwrap(), "[1] ERROR a\n[2] ERROR b\n");
+        drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
