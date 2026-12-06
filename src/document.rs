@@ -281,10 +281,22 @@ pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 /// Reads the whole file, or fails with `FileTooLarge` past `max` bytes. Counts what is
 /// actually read rather than trusting the file's reported length, which can grow while
 /// it is read (or be meaningless, as for a device or a pipe).
+///
+/// The reported length still sizes the buffer, capped at one byte past `max` (all the
+/// limit check ever reads): grown while reading instead, it doubled its way to about twice
+/// the file. The allocation is a fallible one, so running out of memory is an error, not
+/// an abort.
 pub fn read_at_most(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let file = open_disk_file(path)?;
+    let expected = file.metadata().map_or(0, |m| m.len()).min(max + 1);
     let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(expected).unwrap_or(usize::MAX)).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("ファイルを読み込むためのメモリを確保できませんでした（{e}）。ファイルは変更していません。"),
+        )
+    })?;
     file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::new(
@@ -824,6 +836,21 @@ pub(crate) mod tests {
         let e = read_at_most(&path, 10).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
         assert!(e.to_string().contains("大きすぎる"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B3-7: the buffer is sized from the file up front, not grown by doubling while it is
+    /// read (which at the size limit held about twice the file).
+    #[test]
+    fn reads_hold_no_more_than_the_file() {
+        let dir = temp_dir();
+        let path = dir.join("a.md");
+        fs::write(&path, vec![b'a'; 100_000]).unwrap();
+        let bytes = read_at_most(&path, MAX_DOCUMENT_BYTES).unwrap();
+        assert_eq!((bytes.len(), bytes.capacity()), (100_000, 100_000));
+        // Past the limit: only up to one byte past it is ever asked for.
+        let e = read_at_most(&path, 10).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
         fs::remove_dir_all(&dir).unwrap();
     }
 
