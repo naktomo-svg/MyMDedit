@@ -9,6 +9,45 @@ fn check(text: &[u16], e: &Edit) {
     assert!(e.sel_start + e.sel_len <= new_len, "selection past the end");
 }
 
+/// The operations the target runs, in the order of the number the input's op byte picks
+/// them by. That order is what gives the saved corpus its meaning, so a new operation goes
+/// at the end. [`OPS`] is the only list and its length is the only count: an operation
+/// left out of it is a variant never constructed, which rustc warns about.
+#[derive(Clone, Copy)]
+enum Op {
+    Bold,
+    Link,
+    NumberedList,
+    Heading,
+    Rule,
+    CodeBlock,
+    Enter,
+    Quote,
+    Indent,
+    Outdent,
+    Task,
+    Headings,
+    LineIndex,
+    InlineCode,
+}
+
+const OPS: [Op; 14] = [
+    Op::Bold,
+    Op::Link,
+    Op::NumberedList,
+    Op::Heading,
+    Op::Rule,
+    Op::CodeBlock,
+    Op::Enter,
+    Op::Quote,
+    Op::Indent,
+    Op::Outdent,
+    Op::Task,
+    Op::Headings,
+    Op::LineIndex,
+    Op::InlineCode,
+];
+
 // Every toolbar action, list continuation and indentation, at any in-range selection: no
 // panic, and the edit and the selection after it stay inside the text. Heading and line
 // lookups only ever point at line starts inside the text.
@@ -25,22 +64,22 @@ fuzz_target!(|data: &[u8]| {
     let n = text.len();
     let start = usize::from(u16::from_le_bytes([head[0], head[1]])) % (n + 1);
     let len = usize::from(u16::from_le_bytes([head[2], head[3]])) % (n - start + 1);
-    let op = head[4];
+    let op = OPS[usize::from(head[4]) % OPS.len()];
     let is_line_start = |i: usize| i <= n && md_ops::find_line_start(&text, i) == i;
-    let e = match op % 14 {
-        8 | 9 => match md_ops::indent_lines(&text, start, len, op % 14 == 9) {
+    let e = match op {
+        Op::Indent | Op::Outdent => match md_ops::indent_lines(&text, start, len, matches!(op, Op::Outdent)) {
             Some(e) => e,
             None => return,
         },
-        10 => md_ops::toggle_task(&text, start, len),
-        13 => md_ops::inline_code(&text, start, len),
-        11 => {
+        Op::Task => md_ops::toggle_task(&text, start, len),
+        Op::InlineCode => md_ops::inline_code(&text, start, len),
+        Op::Headings => {
             for h in md_ops::headings(&text) {
                 assert!(is_line_start(h.line_start) && (1..=6).contains(&h.level), "heading at {}", h.line_start);
             }
             return;
         }
-        12 => {
+        Op::LineIndex => {
             // The editor's text never holds \n (RichEdit stores lone \r); inside a \r\n pair
             // find_line_start sees the \n as a line of its own, which no count agrees with.
             // So check the text the editor would hold, rather than skip such inputs.
@@ -52,17 +91,17 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(line_start, md_ops::find_line_start(&text, start), "line {line} of position {start}");
             return;
         }
-        0 => md_ops::wrap_selection(&text, start, len, "**", "**", "太字"),
-        1 => md_ops::insert_link(&text, start, len, "[", "テキスト", "https://"),
-        2 => md_ops::prefix_lines(&text, start, len, false, |i| format!("{}. ", i + 1)),
-        3 => md_ops::set_heading(&text, start, heading_level(head[5])),
-        4 => md_ops::insert_block(&text, start, len, "---", true),
-        5 => md_ops::code_block(&text, start, len),
-        6 => match md_ops::on_enter(&text, start, len) {
+        Op::Bold => md_ops::wrap_selection(&text, start, len, "**", "**", "太字"),
+        Op::Link => md_ops::insert_link(&text, start, len, "[", "テキスト", "https://"),
+        Op::NumberedList => md_ops::prefix_lines(&text, start, len, false, |i| format!("{}. ", i + 1)),
+        Op::Heading => md_ops::set_heading(&text, start, heading_level(head[5])),
+        Op::Rule => md_ops::insert_block(&text, start, len, "---", true),
+        Op::CodeBlock => md_ops::code_block(&text, start, len),
+        Op::Enter => match md_ops::on_enter(&text, start, len) {
             Some(e) => e,
             None => return,
         },
-        _ => md_ops::prefix_lines(&text, start, len, true, |_| "> ".into()),
+        Op::Quote => md_ops::prefix_lines(&text, start, len, true, |_| "> ".into()),
     };
     check(&text, &e);
 });
