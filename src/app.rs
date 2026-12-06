@@ -1952,16 +1952,7 @@ impl App {
                 return; // Still dirty, so a discard gate reads this as "not safe".
             }
         }
-        let Some((text, replaced)) = self.text_to_save("Save", &path) else { return };
-        if let Err(e) = document::save_atomic(&path, &text, &format) {
-            // The dirty flag stays: a failed save can never pass for a successful one.
-            self.report_error("Save", &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
-            return;
-        }
-        self.record_saved(&path, format);
-        self.warn_if_replaced(replaced);
-        self.update_title();
-        self.record_recent_folder(&path);
+        self.write_to("Save", &path, format);
     }
 
     fn save_as(&self, _modal: &ModalScope) {
@@ -1981,16 +1972,24 @@ impl App {
                 return;
             }
         };
-        let Some((text, replaced)) = self.text_to_save("SaveAs", &path) else { return };
-        if let Err(e) = document::save_atomic(&path, &text, &format) {
-            // The document was never written there, so it must not claim that path.
-            self.report_error("SaveAs", &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
+        self.write_to("SaveAs", &path, format);
+    }
+
+    /// The part of `save` and `save_as` after the destination is settled: write the
+    /// editor's text to `path` in `format`, and on success make the document that file.
+    /// On failure nothing about the document changes: the dirty flag stays (a failed save
+    /// can never pass for a successful one), and a save as does not claim a path it never
+    /// wrote.
+    fn write_to(&self, context: &str, path: &Path, format: DocumentFormat) {
+        let Some((text, replaced)) = self.text_to_save(context, path) else { return };
+        if let Err(e) = document::save_atomic(path, &text, &format) {
+            self.report_error(context, &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
             return;
         }
-        self.record_saved(&path, format);
+        self.record_saved(path, format);
         self.warn_if_replaced(replaced);
         self.update_title();
-        self.record_recent_folder(&path);
+        self.record_recent_folder(path);
     }
 
     /// The editor's whole text as it is to be written to `path` (and whether U+FFFD had to
