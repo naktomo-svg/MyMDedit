@@ -111,6 +111,44 @@ fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().create(true).append(true).open(path)
 }
 
+/// Whether `file` is still the file named `path`: not deleted (nor pending deletion) and
+/// not renamed away. Two queries on the open handle, no open by path, so it costs far less
+/// than the open it saves. Only the file name is compared: the folder never moves, and
+/// the handle's full path can legitimately spell it differently (a junction, 8.3 names).
+/// A query that fails answers "no", and the log is reopened: the cost of the old way, never
+/// a lost line.
+fn still_at(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, FileStandardInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = FILE_STANDARD_INFO::default();
+    let size = size_of::<FILE_STANDARD_INFO>() as u32;
+    if unsafe { GetFileInformationByHandleEx(handle, FileStandardInfo, (&raw mut info).cast(), size) }.is_err()
+        || info.DeletePending
+        || info.NumberOfLinks == 0
+    {
+        return false;
+    }
+    let mut buf = vec![0u16; 512];
+    let final_path = loop {
+        // Returns the length without the NUL, or the size needed (with it) when too small.
+        // FILE_NAME_NORMALIZED is 0 (the default), so the flags are just VOLUME_NAME_NONE.
+        let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_NONE.0);
+        let n = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, flags) };
+        match n as usize {
+            0 => return false,
+            n if n < buf.len() => break String::from_utf16_lossy(&buf[..n]),
+            n => buf.resize(n, 0),
+        }
+    };
+    let name = final_path.rsplit('\\').next().unwrap_or("");
+    path.file_name().is_some_and(|want| want.to_string_lossy().to_lowercase() == name.to_lowercase())
+}
+
 /// A capped log: opened on its first line and kept open until it is rotated.
 struct LogFile {
     path: PathBuf,
@@ -133,6 +171,13 @@ impl LogFile {
         line: &str,
         mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
     ) -> std::io::Result<()> {
+        // The handle can outlive the file's place at `path`: another instance rotates the
+        // log (this handle is then on error.old.log), or the user deletes it. Writing on
+        // would put the line where nobody looks — or, past the cap, rotate the other
+        // instance's fresh log over the old one.
+        if self.file.as_ref().is_some_and(|f| !still_at(f, &self.path)) {
+            self.file = None;
+        }
         let mut file = match &mut self.file {
             Some(f) => f,
             None => self.file.insert(open(&self.path)?),
@@ -140,16 +185,25 @@ impl LogFile {
         // Rotating is housekeeping; the line is the point. A rotation that fails (the old log
         // held open by another program, two instances panicking at once) must not cost the
         // line, so the log just runs over its cap this time. The size is read from the
-        // handle, not looked up by path.
+        // handle; only past the cap is the path looked at, in case another instance has
+        // rotated it since the check above.
         if file.metadata().is_ok_and(|m| m.len() >= self.max_bytes) {
-            match std::fs::rename(&self.path, self.path.with_extension("old.log")) {
-                Ok(()) => {
-                    // Dropped before reopening: if the open fails, the next line retries it
-                    // instead of writing on into the old log.
-                    self.file = None;
-                    file = self.file.insert(open(&self.path)?);
+            let reopen = if std::fs::metadata(&self.path).is_ok_and(|m| m.len() >= self.max_bytes) {
+                match std::fs::rename(&self.path, self.path.with_extension("old.log")) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        error(&format!("rotate {}", self.path.display()), e);
+                        false
+                    }
                 }
-                Err(e) => error(&format!("rotate {}", self.path.display()), e),
+            } else {
+                true
+            };
+            if reopen {
+                // Dropped before reopening: if the open fails, the next line retries it
+                // instead of writing on into the old log.
+                self.file = None;
+                file = self.file.insert(open(&self.path)?);
             }
         }
         writeln!(file, "{line}")
@@ -304,6 +358,55 @@ mod tests {
         assert_eq!(opens, 2);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[3] ERROR c\n[4] ERROR d\n");
         assert_eq!(std::fs::read_to_string(dir.join("error.old.log")).unwrap(), "[1] ERROR a\n[2] ERROR b\n");
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two instances share error.log. When one rotates it, the other's handle is left on
+    /// error.old.log: writing on there and "rotating" again would rename the fresh log over
+    /// the old one, and the old one's lines would be gone.
+    #[test]
+    fn two_instances_rotating_one_log_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("mymdedit-log-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("error.log");
+        let mut a = super::LogFile::new(path.clone(), 16);
+        let mut b = super::LogFile::new(path.clone(), 16);
+        a.append("A1").unwrap();
+        b.append("B1").unwrap();
+        for line in ["A2", "A3", "A4", "A5", "A6"] {
+            a.append(line).unwrap();
+        }
+        // A has rotated: A1..A5 (with B1) moved aside, A6 in a fresh log.
+        let old = std::fs::read_to_string(dir.join("error.old.log")).unwrap();
+        assert_eq!(old, "A1\nB1\nA2\nA3\nA4\nA5\n");
+        b.append("B2").unwrap();
+        a.append("A7").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("error.old.log")).unwrap(), old);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A6\nB2\nA7\n");
+        drop((a, b));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Deleting the log while the app runs (to start a clean repro, say) must not leave
+    /// the rest of the session writing into a file nobody can see.
+    #[test]
+    fn a_log_deleted_while_open_is_started_again() {
+        let dir = std::env::temp_dir().join(format!("mymdedit-log-deleted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("error.log");
+        let mut log = super::LogFile::new(path.clone(), 1024);
+        log.append("before").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        log.append("after 1").unwrap();
+        log.append("after 2").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after 1\nafter 2\n");
+        // Moved away (as the Recycle Bin does): the log starts again at its own name.
+        let moved = dir.join("moved.log");
+        std::fs::rename(&path, &moved).unwrap();
+        log.append("after 3").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after 3\n");
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "after 1\nafter 2\n");
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
     }
