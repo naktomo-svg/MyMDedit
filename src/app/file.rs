@@ -226,13 +226,13 @@ impl App {
     /// external-change check nor the overwrite check before saving has anything to compare
     /// with, for this document, until it is next read or saved: a protection the user
     /// relies on must not go away silently, whichever way the file came in.
+    ///
+    /// Shown, not recorded: `document::read` and `document::save_atomic` record why the
+    /// stamp could not be taken (with the OS error) where it failed, and a second record
+    /// here would only repeat it without the cause.
     fn warn_if_untracked(&self, what: Untracked, path: &Path, stamp: Option<FileStamp>) {
         if stamp.is_none() {
-            let context = match what {
-                Untracked::Read => "Read stamp",
-                Untracked::Saved => "Save stamp",
-            };
-            self.report_error(context, &untracked_message(what, path), None);
+            self.show_in_banner(&untracked_message(what, path));
         }
     }
 

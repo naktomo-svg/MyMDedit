@@ -1523,6 +1523,13 @@ impl App {
             Some(c) => log::error(context, c),
             None => log::error(context, message),
         }
+        self.show_in_banner(message);
+    }
+
+    /// `report_error` without the record: only for a failure whose cause was recorded
+    /// already, where it happened (a second record would say the same thing again, with
+    /// less in it).
+    fn show_in_banner(&self, message: &str) {
         push_banner_message(&mut self.state.borrow_mut().errors, message);
         self.layout();
     }
