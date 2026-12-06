@@ -180,7 +180,7 @@ impl App {
         // The find dialog is modeless and its own top-level window, so a modal of ours
         // does not disable it. Acting now would change the text under that modal (行へ移動
         // has already counted the lines; the reload prompt has already read `dirty`).
-        // Its message boxes are modals too, so it takes `busy` like any modal command.
+        // Its message boxes are modals too, so it takes the modal guard like any modal command.
         let Some(modal) = self.modal_or_beep() else { return };
         self.find_or_replace(&modal, flags, query, replacement);
     }

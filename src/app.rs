@@ -7,7 +7,7 @@
 //! editor, any WebView2 call), because the handlers it re-enters borrow again.
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 
@@ -34,15 +34,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::dialogs::{self, DiscardChoice, ProjectPage};
-use crate::document::{self, DiskChange, DocumentFormat, FileStamp, OpenedDocument, ReadError};
+use crate::dialogs::{self, ProjectPage};
+use crate::document::DocumentFormat;
 use crate::editor::{Editor, OwnChange};
 use crate::goto_dialog;
 use crate::line_endings;
 use crate::log;
 use crate::md_ops::{self, Edit};
 use crate::preview::{self, Preview};
-use crate::render;
 use crate::settings::{self, AppSettings, SettingsStore, Theme};
 use crate::settings_dialog;
 use crate::theme::{self, Palette, fill};
@@ -408,15 +407,8 @@ pub struct State {
     settings: SettingsStore,
     /// What the error banner shows, oldest first.
     errors: Vec<String>,
-    /// The rendered page. Shared, not cloned, with the preview call that follows each
-    /// render (which must not hold `state` borrowed): up to a few MB per keystroke.
-    /// `Rc<String>`, not `Rc<str>`: building an `Rc<str>` from the renderer's `String`
-    /// would copy it all over again.
-    html: Rc<String>,
-    /// What the preview's copy buttons copy, by index, and the token their links carry
-    /// (`render::parse_copy_link`).
-    code_blocks: Vec<String>,
-    copy_token: u64,
+    /// The preview's current page (`rendered`).
+    page: RenderedPage,
     lines: usize,
     /// The text's length in UTF-16 units (`\r` breaks included, a surrogate pair as 2):
     /// what the footer's 文字 shows, as the spec says — not a count of characters.
@@ -687,6 +679,11 @@ use doc_state::DocState;
 /// The window's handles. A module of its own so that `Cell::set` is out of reach: `ui` is
 /// written back only through `update` (`App::update_ui`), never as a get/set pair between
 /// which a re-entrant call could change a field that the `set` then overwrites.
+///
+/// The limit of that: inside `update`, `*ui = copy` still compiles, and a `copy` taken
+/// earlier (from `get`, or built from scratch) overwrites every field with what it held
+/// then. The types cannot stop it (`Ui` is `Copy`, and `&mut Ui` can always be assigned
+/// whole); the rule is to assign only the fields being changed, never `*ui`.
 mod ui_cell {
     use std::cell::Cell;
 
@@ -732,64 +729,14 @@ use recent::RecentState;
 mod disk_check;
 use disk_check::DiskCheckState;
 
-/// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
-/// leave it set — a stuck `busy` refuses every later modal command and every close.
-struct Busy<'a>(&'a Cell<bool>);
+mod rendered;
+use rendered::RenderedPage;
 
-impl<'a> Busy<'a> {
-    /// `None` when `flag` is already held.
-    fn try_take(flag: &'a Cell<bool>) -> Option<Self> {
-        // Not `then_some`: that would build (and drop) a guard even when already held,
-        // and dropping it would clear the other holder's flag.
-        if flag.replace(true) { None } else { Some(Busy(flag)) }
-    }
-}
+mod file;
+use file::FileState;
 
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
-}
-
-/// Proof that a modal of ours may be shown now, from `App::modal` until dropped. Every
-/// `App` method that shows modal UI (a prompt, a picker, a dialog, a popup menu, a
-/// browser launch that can pump DDE messages) takes `&ModalScope`, so none can be called
-/// without one — which method is modal is stated by its signature, not by a list.
-///
-/// Dropping it frees `busy` first and then runs `then` (`App::deliver_deferred`: what
-/// arrived while the modal was up), once, on every way out of the scope.
-struct ModalScope<'a> {
-    busy: Option<Busy<'a>>,
-    then: Option<Box<dyn FnOnce() + 'a>>,
-}
-
-impl<'a> ModalScope<'a> {
-    /// `None` when `flag` is already held (another modal is up); `then` is not run.
-    fn try_take(flag: &'a Cell<bool>, then: impl FnOnce() + 'a) -> Option<Self> {
-        let busy = Busy::try_take(flag)?;
-        Some(ModalScope { busy: Some(busy), then: Some(Box::new(then)) })
-    }
-
-    /// Ends the scope without running `then`: what waited stays queued for the end of
-    /// the next modal (when the session is about to end, nothing new may appear).
-    fn release_without_delivering(mut self) {
-        self.then = None;
-    }
-}
-
-impl Drop for ModalScope<'_> {
-    fn drop(&mut self) {
-        // Freed first: what `then` delivers takes it again for its own prompts.
-        drop(self.busy.take());
-        let then = self.then.take();
-        // Unwinding from a panic: no prompts now, and a second panic would abort.
-        if let Some(then) = then
-            && !std::thread::panicking()
-        {
-            then();
-        }
-    }
-}
+mod modal;
+use modal::{ModalScope, ModalState};
 
 pub struct App {
     ui: UiCell,
@@ -807,8 +754,8 @@ pub struct App {
     /// The character (`\r` or `\t`) whose key was consumed on key-down, to drop the
     /// WM_CHAR that follows; 0 for none.
     swallow_char: Cell<u16>,
-    /// Re-entrancy guard for commands that show a modal dialog.
-    busy: Cell<bool>,
+    /// Re-entrancy guard for commands that show a modal dialog (`modal`).
+    modal_state: ModalState,
     hovered: Cell<HWND>,
     /// A render request is queued (see `request_render`).
     render_pending: Cell<bool>,
@@ -822,9 +769,8 @@ pub struct App {
     recent: RecentState,
     /// The external-change check (`disk_check`).
     disk_check: DiskCheckState,
-    /// The file of the last drop, waiting for `WM_APP_OPEN_DROPPED`. Only a slot, not a
-    /// queue: a second drop before it is opened replaces the first.
-    dropped: RefCell<Option<PathBuf>>,
+    /// The file commands (`file`).
+    file: FileState,
 }
 
 thread_local! {
@@ -861,9 +807,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             zoom: 100,
             settings,
             errors: Vec::new(),
-            html: Rc::default(),
-            code_blocks: Vec::new(),
-            copy_token: 0,
+            page: RenderedPage::default(),
             lines: 1,
             utf16_units: 0,
             scroll_ratio: 0.0,
@@ -875,7 +819,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         suppress_dirty: Cell::new(false),
         close_confirmed: Cell::new(false),
         swallow_char: Cell::new(0),
-        busy: Cell::new(false),
+        modal_state: ModalState::default(),
         hovered: Cell::new(HWND::default()),
         wheel_accum: Cell::new(0),
         render_pending: Cell::new(false),
@@ -883,7 +827,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         find: FindState::leaked_for_app_lifetime(),
         recent: RecentState::default(),
         disk_check: DiskCheckState::default(),
-        dropped: RefCell::new(None),
+        file: FileState::default(),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -956,11 +900,6 @@ fn push_banner_message(messages: &mut Vec<String>, message: &str) {
     }
 }
 
-/// The banner for a failed read: `message` (which names the file) and then the cause.
-fn file_error_message(message: &str, e: &ReadError) -> String {
-    format!("{message} ({e})")
-}
-
 /// The 見出しへ移動 menu's items for `entries`: (flags, id, menu text). A heading's id is
 /// its index + 1 (TrackPopupMenu returns 0 for "none chosen"); its label, plain text from
 /// `md_ops`, becomes menu text here, once (`win::menu_text`).
@@ -972,32 +911,6 @@ fn outline_items(entries: &[md_ops::OutlineEntry]) -> Vec<(MENU_ITEM_FLAGS, usiz
             None => (MF_STRING | MF_GRAYED, 0, win::menu_text(&e.label)),
         })
         .collect()
-}
-
-/// What had just happened to a file whose stamp could not be taken.
-#[derive(Clone, Copy)]
-enum Untracked {
-    Read,
-    Saved,
-}
-
-/// The banner for a file whose stamp could not be taken (`App::warn_if_untracked`).
-fn untracked_message(what: Untracked, path: &Path) -> String {
-    let done = match what {
-        Untracked::Read => "読み込みましたが、読み込んだ",
-        Untracked::Saved => "保存しましたが、保存した",
-    };
-    format!(
-        "{done}ファイルの更新日時とサイズを記録できませんでした: {}  次に開くか保存するまで、別のアプリによる変更を検知できません。",
-        path.display()
-    )
-}
-
-/// A dropped file that will not be opened: recorded, and the user hears it (`beep`)
-/// rather than dropping it and seeing nothing happen.
-fn refuse_drop(why: impl std::fmt::Display) {
-    log::error("FileDrop", why);
-    beep();
 }
 
 /// The "can't do that now" answer to a click or a key.
@@ -1031,7 +944,8 @@ impl App {
     /// The only way `ui` changes (`UiCell` has no other). `f` gets the current value and
     /// nothing can run between the read and the write back, so a field another path
     /// changed in the meantime (the find dialog's handle, cleared by FR_DIALOGTERM) is
-    /// never overwritten with a stale copy. `f` must not call into `App` or Win32.
+    /// never overwritten with a stale copy. `f` must not call into `App` or Win32, and
+    /// must assign only the fields it changes, never `*ui` whole (see `ui_cell`).
     fn update_ui(&self, f: impl FnOnce(&mut Ui)) {
         self.ui.update(f);
     }
@@ -1173,18 +1087,19 @@ impl App {
 
             self.find.init();
 
-            let built = Ui {
-                hwnd,
-                editor: editor.hwnd(),
-                tooltip,
-                error_close,
-                buttons,
-                file_menu: GetSubMenu(menu, 0),
-                accel,
-                dpi,
-                fonts: Fonts::default(),
-            };
-            self.update_ui(|ui| *ui = built);
+            // Field by field, not `*ui = …`: whatever else is in `ui` by now stays (the
+            // fonts come next, from `create_fonts`).
+            let (editor, file_menu) = (editor.hwnd(), GetSubMenu(menu, 0));
+            self.update_ui(|ui| {
+                ui.hwnd = hwnd;
+                ui.editor = editor;
+                ui.tooltip = tooltip;
+                ui.error_close = error_close;
+                ui.buttons = buttons;
+                ui.file_menu = file_menu;
+                ui.accel = accel;
+                ui.dpi = dpi;
+            });
             self.create_fonts();
             // `reapply_display` minus the render: there is no preview yet, and the first
             // render follows the document's load.
@@ -1429,7 +1344,8 @@ impl App {
         let hdc = unsafe { GetDC(Some(ui.hwnd)) };
         if hdc.is_invalid() {
             // Unmeasured, the banner gets its minimum height: some of the text may be cut.
-            log::error("GetDC", "no DC to measure the error banner");
+            // Measured on every layout, so a failure would otherwise repeat in the log.
+            win::error_once("GetDC", "error banner measure", "no DC to measure with");
         } else {
             let font = win::select_font(hdc, ui.fonts.ui, "error banner measure");
             let flags = DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT;
@@ -1614,19 +1530,15 @@ impl App {
             Some(c) => log::error(context, c),
             None => log::error(context, message),
         }
-        push_banner_message(&mut self.state.borrow_mut().errors, message);
-        self.layout();
+        self.show_in_banner(message);
     }
 
-    /// `message` names the file (`read_and_apply` builds it); the cause follows it. An
-    /// encoding error's text is written for the user but does not say which file it is
-    /// about — a file opened from the command line or a drop shows it over the sample.
-    fn report_file_error(&self, context: &str, message: &str, e: &ReadError) {
-        let cause: Option<&dyn std::fmt::Display> = match e {
-            ReadError::Io(io) => Some(io),
-            ReadError::InvalidEncoding(_) | ReadError::ContainsNul | ReadError::EditorReplaces { .. } => None,
-        };
-        self.report_error(context, &file_error_message(message, e), cause);
+    /// `report_error` without the record: only for a failure whose cause was recorded
+    /// already, where it happened (a second record would say the same thing again, with
+    /// less in it).
+    fn show_in_banner(&self, message: &str) {
+        push_banner_message(&mut self.state.borrow_mut().errors, message);
+        self.layout();
     }
 
     fn dismiss_error(&self) {
@@ -1669,21 +1581,14 @@ impl App {
             Err(e) => return log::error("rerender", &e),
         };
         let markdown = String::from_utf16_lossy(&text);
-        // A fresh token per render: the document cannot learn it, so it cannot forge a
-        // copy button, and a click on a page already replaced names nothing.
-        // Must be unguessable to the document (render::to_html_document): the system RNG,
-        // falling back to the keyed hash only if that fails.
-        let copy_token = win::secure_random_u64()
-            .inspect_err(|e| log::error("secure_random_u64", e))
-            .unwrap_or_else(|_| document::random_u64());
-        let rendered = render::to_html_document(&markdown, self.state.borrow().settings.current(), copy_token);
+        // Taken before `state` is borrowed: it calls the OS and may record a failure.
+        let copy_token = RenderedPage::new_token();
+        let page = RenderedPage::render(&markdown, self.state.borrow().settings.current(), copy_token);
         {
             let mut st = self.state.borrow_mut();
             st.lines = line_endings::count_lines(&text);
             st.utf16_units = text.len();
-            st.html = Rc::new(rendered.html);
-            st.code_blocks = rendered.code_blocks;
-            st.copy_token = copy_token;
+            st.page = page;
         }
         self.invalidate_footer();
         self.refresh_preview();
@@ -1692,16 +1597,13 @@ impl App {
     pub fn refresh_preview(&self) {
         // A second handle on the page, not a copy of it; the borrow ends here, before
         // WebView2 is called.
-        let html = Rc::clone(&self.state.borrow().html);
+        let html = self.state.borrow().page.html();
         preview::navigate(self, &html);
     }
 
     /// A copy button in the preview was clicked: `uri` is its link.
     pub fn copy_code_block(&self, uri: &str) {
-        let text = {
-            let st = self.state.borrow();
-            render::parse_copy_link(uri, st.copy_token).and_then(|i| st.code_blocks.get(i).cloned())
-        };
+        let text = self.state.borrow().page.code_for_copy_link(uri);
         let Some(text) = text else {
             log::error("PreviewCopyIgnored", "copy link does not name a code block of the current render");
             return;
@@ -1716,102 +1618,10 @@ impl App {
         (st.zoom, st.scroll_ratio)
     }
 
-    /// Takes the modal re-entrancy guard; `None` when a modal of ours is already up. When
-    /// the scope ends, what waited for it is delivered (`deliver_deferred`).
-    fn modal(&self) -> Option<ModalScope<'_>> {
-        ModalScope::try_take(&self.busy, || self.deliver_deferred())
-    }
-
-    /// `modal` for something the user just asked for: refused, it beeps rather than
-    /// doing nothing without a word.
-    fn modal_or_beep(&self) -> Option<ModalScope<'_>> {
-        let modal = self.modal();
-        if modal.is_none() {
-            beep();
-        }
-        modal
-    }
-
     /// Changes the editor makes until the guard drops are the app's own, not the user's.
     /// The editor's calls that send `EN_CHANGE` take this scope (`editor::OwnChange`).
     fn suppress_dirty(&self) -> OwnChange<'_> {
         OwnChange::begin(&self.suppress_dirty)
-    }
-
-    /// Makes `content` the document's text and `file` (path, format, stamp) its file, clean
-    /// (after the caller has confirmed discarding). The text goes in first: when the editor
-    /// does not take all of it, the document's path and format are not switched to a file
-    /// whose text the editor does not hold — a save would write part of it over the file.
-    /// The failure is reported as `message` under `context`.
-    fn load_document(
-        &self,
-        content: &str,
-        file: (Option<PathBuf>, DocumentFormat, Option<FileStamp>),
-        context: &str,
-        message: &str,
-    ) -> bool {
-        let editor = self.editor();
-        let suppress = self.suppress_dirty();
-        // Kept to put back if the new text does not go in whole. The undo history and the
-        // scroll position cannot be put back; the text, the selection and dirty can.
-        let previous = editor.text_and_selection();
-        let result = editor.set_text(&suppress, content);
-        let restored = result.is_err()
-            && match previous {
-                Ok((previous, start, len)) => {
-                    let back =
-                        editor.set_units(&suppress, &previous).inspect_err(|e| log::error("load_document restore", e));
-                    if back.is_ok() {
-                        editor.set_selection(start, len);
-                        editor.scroll_caret();
-                    }
-                    back.is_ok()
-                }
-                Err(e) => {
-                    log::error("load_document restore", &e);
-                    false
-                }
-            };
-        // EN_CHANGE from set_text has already asked for this; it coalesces, so asking again
-        // only covers the case where no notification came.
-        self.request_render();
-        drop(suppress);
-        match result {
-            Ok(()) => {
-                let (path, format, stamp) = file;
-                self.state.borrow_mut().doc.set_document(path, format, stamp);
-                self.mark_clean();
-                self.update_title();
-                true
-            }
-            Err(e) => {
-                let outcome = if restored {
-                    "今の文書の本文はそのまま残っていますが、元に戻す履歴は消えました。"
-                } else {
-                    // What the editor holds now is in no file: untitled, so no save can
-                    // put it over one without the picker, and unsaved, so closing asks.
-                    {
-                        let mut st = self.state.borrow_mut();
-                        st.doc.set_document(None, DocumentFormat::default(), None);
-                        st.doc.mark_dirty();
-                    }
-                    self.update_title();
-                    "エディタの内容は無題の文書として残しています。"
-                };
-                self.report_error(context, &format!("{message} (エディタに読み込めませんでした。{outcome})"), Some(&e));
-                false
-            }
-        }
-    }
-
-    /// The document no longer has unsaved changes (read, saved, or replaced). Every such
-    /// change comes through here, so a shutdown block reason registered while it was
-    /// dirty (`on_query_end_session`) never outlives the changes it was about.
-    fn mark_clean(&self) {
-        let was_dirty = self.state.borrow_mut().doc.mark_clean();
-        if was_dirty {
-            self.release_shutdown_block();
-        }
     }
 
     fn set_zoom(&self, zoom: i32) {
@@ -1937,265 +1747,7 @@ impl App {
         self.persist_settings(|s| *s = edits.apply(s));
     }
 
-    // ---- recent folders: `recent` ----------------------------------------------------
-
-    /// Handles what waited for a modal dialog to close, unless one is up; then it runs
-    /// again when that modal's `ModalScope` ends: a waiting probe result (it opens a
-    /// discard prompt and a file picker, which must never stack on another modal) and a
-    /// disk check whose result was dropped.
-    fn deliver_deferred(&self) {
-        // Once closing is decided the window may already be destroyed (終了 runs
-        // DestroyWindow inside its command): a prompt owned by it must not appear.
-        if self.close_confirmed.get() {
-            return;
-        }
-        let Some(modal) = self.modal() else { return };
-        let pending = self.recent.take_pending();
-        match pending {
-            // When `modal` ends this runs again for the rest: the disk recheck, and a
-            // newer probe result that arrived while this one's prompts were up.
-            Some((folder, result)) => self.on_folder_probed(&modal, &folder, result),
-            None => {
-                // Nothing of its own was shown: coming back here would only loop.
-                modal.release_without_delivering();
-                if self.disk_check.take_recheck() {
-                    self.check_external_change();
-                }
-            }
-        }
-    }
-
-    // ---- file commands ---------------------------------------------------------------
-
-    /// True when it is safe to replace the document. A save that fails or whose picker
-    /// is cancelled leaves the document dirty, which reads as "not safe".
-    /// `fail_open` decides what an undisplayable prompt means (true only for closing
-    /// the window, so it can never become unclosable).
-    fn confirm_discard(&self, modal: &ModalScope, fail_open: bool) -> bool {
-        if !self.state.borrow().doc.dirty() {
-            return true;
-        }
-        match dialogs::confirm_discard(self.hwnd()) {
-            Ok(DiscardChoice::Save) => {
-                self.save(modal);
-                !self.state.borrow().doc.dirty()
-            }
-            Ok(DiscardChoice::Discard) => true,
-            Ok(DiscardChoice::Cancel) => false,
-            Err(e) => {
-                log::error("confirm_discard", &e);
-                fail_open
-            }
-        }
-    }
-
-    fn new_document(&self, modal: &ModalScope) {
-        if !self.confirm_discard(modal, false) {
-            return;
-        }
-        self.load_document(
-            SAMPLE_CONTENT,
-            (None, DocumentFormat::default(), None),
-            "New",
-            "新しい文書を作れませんでした。",
-        );
-    }
-
-    fn open(&self, modal: &ModalScope) {
-        // Gate before the picker: a save the gate triggers must never be followed by
-        // loading a pre-save snapshot of the file it just wrote.
-        if !self.confirm_discard(modal, false) {
-            return;
-        }
-        match dialogs::open_file(self.hwnd(), None) {
-            Ok(Some(path)) => self.read_and_apply(&path, "Open", "ファイルを開けませんでした"),
-            Ok(None) => {}
-            Err(e) => self.report_error("Open", &format!("ファイルを開けませんでした。 ({})", e.message()), Some(&e)),
-        }
-    }
-
-    fn open_path(&self, modal: &ModalScope, path: &Path) {
-        if !self.confirm_discard(modal, false) {
-            return;
-        }
-        self.read_and_apply(path, "OpenFile", "ファイルを開けませんでした");
-    }
-
-    /// A file dropped on the window. Opened later, from `WM_APP_OPEN_DROPPED`: an editor
-    /// drop arrives from inside the dragging program's drag loop, which must not wait on
-    /// the discard prompt. A drop while a modal of ours is up is refused, not deferred —
-    /// the user can drop it again once the dialog is gone. Every refusal goes through
-    /// `refuse_drop`, so the user hears it, as for any other refused click or key.
-    fn on_file_dropped(&self, path: Option<PathBuf>) {
-        let Some(path) = path else {
-            return refuse_drop("could not read the dropped file's name");
-        };
-        if self.busy.get() {
-            return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
-        }
-        *self.dropped.borrow_mut() = Some(path);
-        unsafe {
-            if let Err(e) = PostMessageW(Some(self.hwnd()), WM_APP_OPEN_DROPPED, WPARAM(0), LPARAM(0)) {
-                self.dropped.borrow_mut().take();
-                refuse_drop(format!("PostMessage: {e}"));
-            }
-        }
-    }
-
-    /// Opens the dropped file the way 開く does (`open_path`): the same discard prompt
-    /// and the same read, so the same errors.
-    fn open_dropped(&self) {
-        let Some(path) = self.dropped.borrow_mut().take() else { return };
-        if self.close_confirmed.get() {
-            return;
-        }
-        let Some(modal) = self.modal() else {
-            return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
-        };
-        self.open_path(&modal, &path);
-    }
-
-    /// On failure the current document is deliberately left untouched. `what` is the
-    /// failure without the file (「ファイルを開けませんでした」); the message adds the path,
-    /// so every way in names the file it is about.
-    fn read_and_apply(&self, path: &Path, context: &str, what: &str) {
-        let message = format!("{what}: {}", path.display());
-        match document::read(path) {
-            Ok(doc) => self.apply_opened(doc, context, &message),
-            Err(e) => self.report_file_error(context, &message, &e),
-        }
-    }
-
-    /// Every read funnels through here, so the path, the on-disk format and the text
-    /// can never describe different files.
-    fn apply_opened(&self, doc: OpenedDocument, context: &str, message: &str) {
-        if self.load_document(&doc.content, (Some(doc.path.clone()), doc.format, doc.stamp), context, message) {
-            self.warn_if_untracked(Untracked::Read, &doc.path, doc.stamp);
-            self.record_recent_folder(&doc.path);
-        }
-    }
-
-    /// The document is now `path`, recorded at `stamp`. Without a stamp, neither the
-    /// external-change check nor the overwrite check before saving has anything to compare
-    /// with, for this document, until it is next read or saved: a protection the user
-    /// relies on must not go away silently, whichever way the file came in.
-    fn warn_if_untracked(&self, what: Untracked, path: &Path, stamp: Option<FileStamp>) {
-        if stamp.is_none() {
-            let context = match what {
-                Untracked::Read => "Read stamp",
-                Untracked::Saved => "Save stamp",
-            };
-            self.report_error(context, &untracked_message(what, path), None);
-        }
-    }
-
-    fn save(&self, modal: &ModalScope) {
-        let (path, format, recorded, name) = {
-            let st = self.state.borrow();
-            (st.doc.path().map(Path::to_path_buf), st.doc.format(), st.doc.disk_stamp(), st.doc.name().to_owned())
-        };
-        let Some(path) = path else {
-            self.save_as(modal);
-            return;
-        };
-        if let Some(recorded) = recorded
-            && let DiskChange::Modified(now) = document::check_disk(&path, recorded)
-        {
-            // An undisplayable prompt saves anyway: refusing would leave the document
-            // with no way to be saved to its own file.
-            let overwrite = dialogs::confirm_overwrite(self.hwnd(), &name).unwrap_or_else(|e| {
-                log::error("confirm_overwrite", &e);
-                true
-            });
-            if !overwrite {
-                self.state.borrow_mut().doc.decline_overwrite(now);
-                return; // Still dirty, so a discard gate reads this as "not safe".
-            }
-        }
-        self.write_to("Save", &path, format);
-    }
-
-    fn save_as(&self, _modal: &ModalScope) {
-        let (name, format) = {
-            let st = self.state.borrow();
-            (st.doc.name().to_owned(), st.doc.format())
-        };
-        let path = match dialogs::save_file(self.hwnd(), &name) {
-            Ok(Some(p)) => p,
-            Ok(None) => return,
-            Err(e) => {
-                self.report_error(
-                    "SaveAs picker",
-                    &format!("保存先を選択できませんでした。 ({})", e.message()),
-                    Some(&e),
-                );
-                return;
-            }
-        };
-        self.write_to("SaveAs", &path, format);
-    }
-
-    /// The part of `save` and `save_as` after the destination is settled: write the
-    /// editor's text to `path` in `format`, and on success make the document that file.
-    /// On failure nothing about the document changes: the dirty flag stays (a failed save
-    /// can never pass for a successful one), and a save as does not claim a path it never
-    /// wrote.
-    fn write_to(&self, context: &str, path: &Path, format: DocumentFormat) {
-        let Some((text, replaced)) = self.text_to_save(context, path) else { return };
-        let stamp = match document::save_atomic(path, &text, &format) {
-            Ok(stamp) => stamp,
-            Err(e) => {
-                self.report_error(context, &format!("保存できませんでした: {} ({e})", path.display()), Some(&e));
-                return;
-            }
-        };
-        self.record_saved(path, format, stamp);
-        self.warn_if_replaced(replaced);
-        self.update_title();
-        self.record_recent_folder(path);
-    }
-
-    /// The editor's whole text as it is to be written to `path` (and whether U+FFFD had to
-    /// stand in for a lone surrogate), or `None` — reported, nothing written, the dirty
-    /// flag kept — when the editor did not hand all of it over: an empty or cut-short text
-    /// would be written over the file.
-    fn text_to_save(&self, context: &str, path: &Path) -> Option<(String, bool)> {
-        match self.editor().text() {
-            Ok(units) => Some(document::text_from_editor(&units)),
-            Err(e) => {
-                self.report_error(
-                    context,
-                    &format!("保存できませんでした: {} (エディタから本文を取り出せませんでした。ファイルは変更していません。)", path.display()),
-                    Some(&e),
-                );
-                None
-            }
-        }
-    }
-
-    /// A save that had to substitute U+FFFD succeeded, but the user must not learn of the
-    /// substitution only by noticing it in the file later.
-    fn warn_if_replaced(&self, replaced: bool) {
-        if replaced {
-            self.report_error(
-                "Save",
-                "保存しましたが、ファイルに書けない文字（壊れたサロゲート）が含まれていたため U+FFFD（�）に置き換えました。",
-                None,
-            );
-        }
-    }
-
-    /// After a successful write to `path` in `format`: the document is that file (a save
-    /// as switches to it; a save names the same one again), clean, and what is on disk
-    /// is now ours — the version `save_atomic` stamped as it wrote it (without one, the
-    /// user is told: `warn_if_untracked`).
-    fn record_saved(&self, path: &Path, format: DocumentFormat, stamp: Option<FileStamp>) {
-        self.state.borrow_mut().doc.set_document(Some(path.to_path_buf()), format, stamp);
-        self.mark_clean();
-        self.warn_if_untracked(Untracked::Saved, path, stamp);
-    }
-
-    // ---- external changes: `disk_check` ---------------------------------------------
+    // ---- file commands: `file`; external changes: `disk_check`; closing --------------
 
     fn exit(&self, modal: &ModalScope) {
         if !self.confirm_discard(modal, false) {
@@ -2716,9 +2268,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_APP_FOLDER_PROBED => {
-            if app.collect_probe_result() {
-                app.deliver_deferred();
-            }
+            app.on_folder_probe_doorbell();
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -2905,21 +2455,21 @@ unsafe extern "system" fn button_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{Busy, ModalScope, push_banner_message};
-    use std::cell::Cell;
+    use super::push_banner_message;
 
-    /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
-    /// count across all of them, so moving code into a child module cannot hide it.
-    fn all_sources() -> String {
-        std::iter::once(include_str!("app.rs")).chain(CHILD_SOURCES.iter().map(|&(_, source)| source)).collect()
-    }
-
-    /// Every `.rs` file under `src/app/` (path relative to it, `/`-separated) and its text.
+    /// Every `.rs` file under `src/app/` (path relative to it, `/`-separated) and its text,
+    /// for a source check to count across `app.rs` and its children alike, so that moving
+    /// code into a child module cannot hide it. (None counts text at present: the rules
+    /// the last one checked — B2-4, deliver only through `ModalScope` — are now kept by
+    /// visibility in `app/modal.rs`.)
     /// `every_child_module_file_is_in_the_source_checks` fails when a file is missing here.
     const CHILD_SOURCES: &[(&str, &str)] = &[
         ("find.rs", include_str!("app/find.rs")),
         ("recent.rs", include_str!("app/recent.rs")),
         ("disk_check.rs", include_str!("app/disk_check.rs")),
+        ("rendered.rs", include_str!("app/rendered.rs")),
+        ("file.rs", include_str!("app/file.rs")),
+        ("modal.rs", include_str!("app/modal.rs")),
     ];
 
     /// A file added under `src/app/` but not to `CHILD_SOURCES` would go uncounted by the
@@ -2944,73 +2494,6 @@ mod tests {
         let mut listed: Vec<String> = CHILD_SOURCES.iter().map(|&(name, _)| name.to_string()).collect();
         listed.sort();
         assert_eq!(on_disk, listed, "add every file under src/app/ to CHILD_SOURCES");
-    }
-
-    /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
-    /// takes the guard itself), however the scope ends; a refused scope runs nothing.
-    #[test]
-    fn modal_scope_frees_the_guard_then_delivers_once() {
-        let flag = Cell::new(false);
-        let runs = Cell::new(0);
-        let then = || {
-            assert!(!flag.get(), "the guard is free when the follow-up runs");
-            runs.set(runs.get() + 1);
-        };
-        let scope = ModalScope::try_take(&flag, then).expect("free");
-        assert!(ModalScope::try_take(&flag, || runs.set(100)).is_none(), "a second modal is refused");
-        assert!(flag.get(), "refusing leaves the first scope's guard in place");
-        assert_eq!(runs.get(), 0, "neither has delivered yet");
-        drop(scope);
-        assert_eq!((flag.get(), runs.get()), (false, 1));
-
-        // An early return (here, `?`) ends the scope the same way.
-        let early = || -> Option<()> {
-            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1))?;
-            None?
-        };
-        assert_eq!(early(), None);
-        assert_eq!((flag.get(), runs.get()), (false, 2));
-
-        // Ended without delivering: the guard is freed, the follow-up never runs.
-        ModalScope::try_take(&flag, || runs.set(100)).expect("free").release_without_delivering();
-        assert_eq!((flag.get(), runs.get()), (false, 2));
-    }
-
-    /// A scope left by a panic frees the guard but delivers nothing: no prompt while
-    /// unwinding, and no second panic (an abort) from inside the follow-up.
-    #[test]
-    fn modal_scope_delivers_nothing_while_unwinding() {
-        let flag = Cell::new(false);
-        let runs = Cell::new(0);
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1)).expect("free");
-            panic!("inside the modal");
-        }));
-        assert!(unwound.is_err());
-        assert_eq!((flag.get(), runs.get()), (false, 0));
-    }
-
-    /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
-    /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
-    #[test]
-    fn deferred_work_is_delivered_by_the_scope_only() {
-        let source = &all_sources();
-        let by_hand = source.matches(concat!("drop(", "busy)")).count();
-        assert_eq!(by_hand, 0, "end the modal by dropping its ModalScope");
-        let calls = source.matches(concat!(".deliver_", "deferred()")).count();
-        // `App::modal`'s follow-up and the folder-probe doorbell (no modal of its own).
-        assert_eq!(calls, 2, "a new deliver_deferred() call: should it be a ModalScope instead?");
-    }
-
-    /// A file whose stamp could not be taken is named, with what did succeed, whichever
-    /// way it came in: the external-change check is off for it either way.
-    #[test]
-    fn an_untracked_file_is_reported_on_read_and_on_save() {
-        use super::{Untracked, untracked_message};
-        let path = std::path::Path::new(r"C:\d\a.md");
-        let tail = r"の更新日時とサイズを記録できませんでした: C:\d\a.md  次に開くか保存するまで、別のアプリによる変更を検知できません。";
-        assert_eq!(untracked_message(Untracked::Saved, path), format!("保存しましたが、保存したファイル{tail}"));
-        assert_eq!(untracked_message(Untracked::Read, path), format!("読み込みましたが、読み込んだファイル{tail}"));
     }
 
     /// A heading reaches the 見出しへ移動 menu escaped exactly once: `Q&A` shows as `Q&A`
@@ -3073,22 +2556,6 @@ mod tests {
         assert_eq!(key_text(b'S' as u16, true, true).as_deref(), Some("Ctrl+Shift+S"));
     }
 
-    /// B2-9: an encoding error names the file too, not only what went wrong with it.
-    #[test]
-    fn a_file_error_names_the_file() {
-        use crate::document::ReadError;
-        let message = r"ファイルを開けませんでした: C:\d\sjis.md";
-        for e in [
-            ReadError::ContainsNul,
-            ReadError::EditorReplaces { ch: '\u{2028}', line: 3 },
-            ReadError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)),
-        ] {
-            let banner = super::file_error_message(message, &e);
-            assert!(banner.starts_with(message), "{banner}");
-            assert!(banner.contains(&e.to_string()), "{banner}");
-        }
-    }
-
     /// B2-6: the dialog promises 1 or more, but that promise lives in another module; a 0
     /// must not panic (debug) or wrap to usize::MAX (release) inside the window procedure.
     #[test]
@@ -3106,22 +2573,5 @@ mod tests {
         assert_eq!(super::wheel_steps(0, 240), (2, 0));
         assert_eq!(super::wheel_steps(40, -60), (0, -60)); // direction change drops the remainder
         assert_eq!(super::wheel_steps(-90, -40), (-1, -10));
-    }
-
-    #[test]
-    fn busy_is_held_once_and_released_however_the_holder_leaves() {
-        let flag = Cell::new(false);
-        let held = Busy::try_take(&flag).expect("free");
-        assert!(Busy::try_take(&flag).is_none(), "a second modal is refused");
-        assert!(flag.get(), "refusing must not release the first holder's guard");
-        drop(held);
-        assert!(!flag.get());
-        // An early return (here, `?`) releases it too.
-        let early = || -> Option<()> {
-            let _busy = Busy::try_take(&flag)?;
-            None?
-        };
-        assert_eq!(early(), None);
-        assert!(!flag.get());
     }
 }
