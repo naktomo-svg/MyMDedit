@@ -1,6 +1,8 @@
 //! Small Win32 helpers shared by the windows of this app.
 
-use windows::Win32::Foundation::{COLORREF, GlobalFree, HANDLE, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_BOLD, FW_NORMAL,
     GetMonitorInfoW, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -54,9 +56,28 @@ impl<T> WindowData<T> {
     pub fn attach(hwnd: HWND, data: Box<T>) -> Self {
         // Non-null, aligned and live until Drop turns it back into the Box.
         let data = Box::into_non_null(data);
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, data.as_ptr() as isize) };
+        // A failure (in practice, a window that is gone) leaves the window procedure
+        // without its state, so it falls through to DefWindowProc: logged, as nothing
+        // else would show why the dialog does nothing.
+        crate::log::if_err("WindowData::attach", set_user_data(hwnd, data.as_ptr() as isize));
         Self { hwnd, data }
     }
+}
+
+/// Sets the window's `GWLP_USERDATA`. SetWindowLongPtrW answers the previous value, so
+/// its 0 is also what a window that held 0 answers; only the last error, cleared first,
+/// tells a failure.
+fn set_user_data(hwnd: HWND, value: isize) -> windows::core::Result<()> {
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        if SetWindowLongPtrW(hwnd, GWLP_USERDATA, value) == 0 {
+            let e = windows::core::Error::from_thread();
+            if e.code().is_err() {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<T> std::ops::Deref for WindowData<T> {
@@ -72,7 +93,7 @@ impl<T> Drop for WindowData<T> {
         let ours = self.data.as_ptr() as isize;
         unsafe {
             if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == ours {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                crate::log::if_err("WindowData drop", set_user_data(self.hwnd, 0));
             }
             // Freed only now, with no window pointing at it.
             drop(Box::from_raw(self.data.as_ptr()));
@@ -386,9 +407,7 @@ pub fn set_clipboard_text(hwnd: HWND, text: &str) -> windows::core::Result<()> {
         // emptying, so the clipboard is then left empty (the error says the copy failed).
         let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * size_of::<u16>())?;
         let free = |e: windows::core::Error| {
-            if let Err(free_error) = GlobalFree(Some(memory)) {
-                crate::log::error("GlobalFree", free_error);
-            }
+            crate::log::if_err("GlobalFree", global_free(memory));
             e
         };
         let target = GlobalLock(memory).cast::<u16>();
@@ -407,6 +426,17 @@ pub fn set_clipboard_text(hwnd: HWND, text: &str) -> windows::core::Result<()> {
             crate::log::error("CloseClipboard", &e);
         }
         result
+    }
+}
+
+/// Frees memory from `GlobalAlloc`. GlobalFree answers NULL on success and the handle
+/// back on failure; the crate's wrapper reads that NULL as an invalid handle and so
+/// returns `Err` for every success, which this turns the right way round.
+fn global_free(memory: HGLOBAL) -> windows::core::Result<()> {
+    match unsafe { GlobalFree(Some(memory)) } {
+        Err(_) => Ok(()),
+        // Nothing has run since the call: the last error is still GlobalFree's.
+        Ok(_) => Err(windows::core::Error::from_thread()),
     }
 }
 
@@ -622,6 +652,50 @@ mod tests {
         unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 42) };
         drop(data);
         assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 42);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn global_free_success_is_ok() {
+        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
+        // The crate's own wrapper reads GlobalFree's NULL (success) as an error. Should a
+        // crate update change that, `global_free` has to follow.
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) }.unwrap();
+        assert!(unsafe { windows::Win32::Foundation::GlobalFree(Some(memory)) }.is_err());
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) }.unwrap();
+        assert!(super::global_free(memory).is_ok());
+    }
+
+    #[test]
+    fn user_data_tells_a_failure_from_a_previous_zero() {
+        use super::set_user_data;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE, WINDOW_EX_STYLE,
+            WINDOW_STYLE,
+        };
+        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
+        assert!(set_user_data(gone, 1).is_err(), "not a window");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        // The previous value is 0 here: SetWindowLongPtrW answers 0, which is no failure.
+        assert!(set_user_data(hwnd, 5).is_ok());
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 5);
+        assert!(set_user_data(hwnd, 0).is_ok());
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
