@@ -52,7 +52,7 @@ Generating the AI tech-debt report (`scripts/Analyze-TechDebt.ps1`) has its own 
 
 - RichEdit inserts the line break for Enter on **`WM_KEYDOWN`**, not `WM_CHAR`. List continuation intercepts `VK_RETURN` there and then swallows the `'\r'` `WM_CHAR` that `TranslateMessage` already queued (`swallow_enter_char`). An IME's confirming Enter arrives as `VK_PROCESSKEY`, so it is untouched.
 - RichEdit's default text limit is 32K characters (`EM_EXLIMITTEXT` raises it), and `EM_SETTEXTMODE` only works while the control is empty.
-- `EM_SETTEXTEX` and `EM_SETCHARFORMAT` can raise `EN_CHANGE`; code that changes text or formatting on the app's own behalf sets `suppress_dirty` so it doesn't mark the document modified.
+- `EM_SETTEXTEX` and `EM_SETCHARFORMAT` can raise `EN_CHANGE`. So that the app's own changes don't mark the document modified, the `Editor` methods that send them (`set_text`, `set_units`, `set_font`) take an `editor::OwnChange` scope, made with `App::suppress_dirty()`; a new editor call that can raise `EN_CHANGE` on the app's behalf should take one too.
 - Keyboard focus inside the WebView never reaches the main accelerator table; `AcceleratorKeyPressed` forwards the app's shortcuts (`app::ACCELERATORS` is the single list both paths use).
 - The menu bar has no dark theme; it is painted through the undocumented `WM_UAHDRAWMENU`/`WM_UAHDRAWMENUITEM` messages (`theme.rs`), and popup menus follow uxtheme ordinal 135 (`SetPreferredAppMode`).
 - Owner-drawn buttons report a fast second click as `BN_DOUBLECLICKED` (code 5), which `WM_COMMAND` handling treats as a click.

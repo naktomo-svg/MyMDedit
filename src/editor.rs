@@ -103,7 +103,9 @@ fn face_name(face: &str, field_len: usize) -> Option<Vec<u16>> {
 ///
 /// `set_text`, `set_units` and `set_font` — the calls whose `EM_SETTEXTEX` and
 /// `EM_SETCHARFORMAT` send `EN_CHANGE` back synchronously — require one, so a new caller
-/// cannot forget it and mark the document modified by a change of the app's own.
+/// cannot leave it out and mark the document modified by a change of the app's own. The
+/// app makes it through `App::suppress_dirty`. That the flag is the one `EN_CHANGE` is
+/// checked against is not enforced: `begin` takes any `Cell<bool>`.
 pub struct OwnChange<'a> {
     flag: &'a Cell<bool>,
     before: bool,
