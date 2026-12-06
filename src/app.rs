@@ -1581,7 +1581,9 @@ impl App {
             Err(e) => return log::error("rerender", &e),
         };
         let markdown = String::from_utf16_lossy(&text);
-        let page = RenderedPage::render(&markdown, self.state.borrow().settings.current());
+        // Taken before `state` is borrowed: it calls the OS and may record a failure.
+        let copy_token = RenderedPage::new_token();
+        let page = RenderedPage::render(&markdown, self.state.borrow().settings.current(), copy_token);
         {
             let mut st = self.state.borrow_mut();
             st.lines = line_endings::count_lines(&text);
