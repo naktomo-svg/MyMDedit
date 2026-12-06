@@ -5,6 +5,8 @@
 //! — the same representation WinUI's `TextBox` used — and selection offsets are UTF-16
 //! code units into that text, which is what `md_ops` and `search` operate on.
 
+use std::cell::Cell;
+
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::UI::Controls::RichEdit::{
@@ -94,6 +96,31 @@ fn face_name(face: &str, field_len: usize) -> Option<Vec<u16>> {
     (units.len() < field_len && !units.contains(&0)).then_some(units)
 }
 
+/// A change the app makes to the editor on its own behalf (loading a file, putting text
+/// back, applying the font), in progress: the `flag` it was begun with is set until it
+/// drops, then put back as it was (so scopes nest). The owner of the flag reads it when
+/// `EN_CHANGE` arrives, and a change made inside the scope is not the user's edit.
+///
+/// `set_text`, `set_units` and `set_font` — the calls whose `EM_SETTEXTEX` and
+/// `EM_SETCHARFORMAT` send `EN_CHANGE` back synchronously — require one, so a new caller
+/// cannot forget it and mark the document modified by a change of the app's own.
+pub struct OwnChange<'a> {
+    flag: &'a Cell<bool>,
+    before: bool,
+}
+
+impl<'a> OwnChange<'a> {
+    pub fn begin(flag: &'a Cell<bool>) -> Self {
+        OwnChange { flag, before: flag.replace(true) }
+    }
+}
+
+impl Drop for OwnChange<'_> {
+    fn drop(&mut self) {
+        self.flag.set(self.before);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Editor(pub HWND);
 
@@ -164,13 +191,14 @@ impl Editor {
 
     /// Replaces the whole text and clears the undo history. `Err` when the editor did not
     /// take all of it; what it then holds is unknown (none, part, or the previous text).
-    pub fn set_text(&self, text: &str) -> Result<(), TextError> {
-        self.set_units(&editor_units(text))
+    /// Sends `EN_CHANGE`, inside `own`.
+    pub fn set_text(&self, own: &OwnChange, text: &str) -> Result<(), TextError> {
+        self.set_units(own, &editor_units(text))
     }
 
     /// `set_text` for text already in the editor's form (as `text` returns it), to put
     /// back what was there.
-    pub fn set_units(&self, units: &[u16]) -> Result<(), TextError> {
+    pub fn set_units(&self, _own: &OwnChange, units: &[u16]) -> Result<(), TextError> {
         let mut buf = Vec::with_capacity(units.len() + 1);
         buf.extend_from_slice(units);
         buf.push(0);
@@ -250,8 +278,9 @@ impl Editor {
     }
 
     /// `size_px` is in device-independent pixels at 96 DPI (what the settings store);
-    /// RichEdit takes twips and scales them to the monitor itself.
-    pub fn set_font(&self, face: &str, size_px: f64, color: COLORREF) {
+    /// RichEdit takes twips and scales them to the monitor itself. Can send `EN_CHANGE`,
+    /// inside `_own`.
+    pub fn set_font(&self, _own: &OwnChange, face: &str, size_px: f64, color: COLORREF) {
         let mut cf = CHARFORMAT2W::default();
         cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
         cf.Base.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR;
@@ -385,6 +414,22 @@ mod tests {
         let fits = format!("{}😀", "x".repeat(29));
         assert_eq!(face_name(&fits, FIELD), Some(w(&fits)));
         assert_eq!(face_name("Cons\0olas", FIELD), None);
+    }
+
+    /// The scope that `set_text`, `set_units` and `set_font` require: the flag is set while
+    /// it lives and put back as it was after, so scopes nest.
+    #[test]
+    fn own_change_scopes_nest() {
+        use super::OwnChange;
+        let flag = std::cell::Cell::new(false);
+        let outer = OwnChange::begin(&flag);
+        {
+            let _inner = OwnChange::begin(&flag);
+            assert!(flag.get());
+        }
+        assert!(flag.get(), "the inner scope leaves the outer one in force");
+        drop(outer);
+        assert!(!flag.get());
     }
 
     #[test]

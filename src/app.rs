@@ -36,7 +36,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::dialogs::{self, DiscardChoice, ProjectPage};
 use crate::document::{self, DiskChange, DocumentFormat, FileStamp, OpenedDocument, ReadError};
-use crate::editor::Editor;
+use crate::editor::{Editor, OwnChange};
 use crate::goto_dialog;
 use crate::line_endings;
 use crate::log;
@@ -752,24 +752,6 @@ impl Drop for ModalScope<'_> {
     }
 }
 
-/// `App::suppress_dirty` set until dropped, then put back as it was (so it nests).
-struct SuppressDirty<'a> {
-    flag: &'a Cell<bool>,
-    before: bool,
-}
-
-impl<'a> SuppressDirty<'a> {
-    fn set(flag: &'a Cell<bool>) -> Self {
-        SuppressDirty { flag, before: flag.replace(true) }
-    }
-}
-
-impl Drop for SuppressDirty<'_> {
-    fn drop(&mut self) {
-        self.flag.set(self.before);
-    }
-}
-
 pub struct App {
     ui: Cell<Ui>,
     /// The fonts whose handles `ui.fonts` holds; `None` until the window is built.
@@ -1319,8 +1301,8 @@ impl App {
                 self.palette.get().editor_text,
             )
         };
-        let _suppress = self.suppress_dirty();
-        self.editor().set_font(&face, size, color);
+        let own = self.suppress_dirty();
+        self.editor().set_font(&own, &face, size, color);
     }
 
     fn layout(&self) {
@@ -1700,8 +1682,9 @@ impl App {
     }
 
     /// Changes the editor makes until the guard drops are the app's own, not the user's.
-    fn suppress_dirty(&self) -> SuppressDirty<'_> {
-        SuppressDirty::set(&self.suppress_dirty)
+    /// The editor's calls that send `EN_CHANGE` take this scope (`editor::OwnChange`).
+    fn suppress_dirty(&self) -> OwnChange<'_> {
+        OwnChange::begin(&self.suppress_dirty)
     }
 
     /// Makes `content` the document's text and `file` (path, format, stamp) its file, clean
@@ -1721,11 +1704,12 @@ impl App {
         // Kept to put back if the new text does not go in whole. The undo history and the
         // scroll position cannot be put back; the text, the selection and dirty can.
         let previous = editor.text_and_selection();
-        let result = editor.set_text(content);
+        let result = editor.set_text(&suppress, content);
         let restored = result.is_err()
             && match previous {
                 Ok((previous, start, len)) => {
-                    let back = editor.set_units(&previous).inspect_err(|e| log::error("load_document restore", e));
+                    let back =
+                        editor.set_units(&suppress, &previous).inspect_err(|e| log::error("load_document restore", e));
                     if back.is_ok() {
                         editor.set_selection(start, len);
                         editor.scroll_caret();
@@ -2870,7 +2854,7 @@ unsafe extern "system" fn button_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{Busy, ModalScope, SuppressDirty, push_banner_message};
+    use super::{Busy, ModalScope, push_banner_message};
     use std::cell::Cell;
 
     /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
@@ -3096,18 +3080,5 @@ mod tests {
     fn ui_is_written_back_only_by_update_ui() {
         let writes = all_sources().matches(concat!(".ui", ".set(")).count();
         assert_eq!(writes, 2, "write `ui` through `App::update_ui`, not a get/set pair");
-    }
-
-    #[test]
-    fn suppress_dirty_nests() {
-        let flag = Cell::new(false);
-        let outer = SuppressDirty::set(&flag);
-        {
-            let _inner = SuppressDirty::set(&flag);
-            assert!(flag.get());
-        }
-        assert!(flag.get(), "the inner guard leaves the outer one in force");
-        drop(outer);
-        assert!(!flag.get());
     }
 }
