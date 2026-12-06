@@ -5,6 +5,7 @@
 //! defined here.
 
 use std::cell::Cell;
+use std::ptr::NonNull;
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Controls::Dialogs::{
@@ -31,9 +32,9 @@ struct FindData {
 
 /// The find dialog and the data it writes into.
 pub(super) struct FindState {
-    /// Leaked in `init`, and only ever reached through this raw pointer (see `show_find`).
-    /// Null until then.
-    data: Cell<*mut FindData>,
+    /// Allocated (and leaked) with the state itself, so there is no time at which it is
+    /// missing, and only ever reached through this raw pointer (see `show_find`).
+    data: NonNull<FindData>,
     /// The id of `FINDMSGSTRINGW`, the message the dialog notifies through; 0 until `init`.
     message: Cell<u32>,
     /// The open dialog; invalid while none is open.
@@ -44,8 +45,11 @@ pub(super) struct FindState {
 
 impl Default for FindState {
     fn default() -> Self {
+        // Leaked: the modeless dialog keeps pointers into it while it is open, and the
+        // app has one FindState for its lifetime.
+        let data = Box::new(FindData { fr: FINDREPLACEW::default(), find: [0; 512], replace: [0; 512] });
         FindState {
-            data: Cell::new(std::ptr::null_mut()),
+            data: NonNull::from(Box::leak(data)),
             message: Cell::new(0),
             dialog: Cell::new(HWND::default()),
             is_replace: Cell::new(false),
@@ -54,13 +58,10 @@ impl Default for FindState {
 }
 
 impl FindState {
-    /// Registers the dialog's message and allocates (and leaks) its data. Called once,
-    /// while the main window is created.
+    /// Registers the dialog's message. Called once, while the main window is created.
     pub(super) fn init(&self) {
         let message = unsafe { RegisterWindowMessageW(FINDMSGSTRINGW) };
         self.message.set(message);
-        let data = Box::into_raw(Box::new(FindData { fr: FINDREPLACEW::default(), find: [0; 512], replace: [0; 512] }));
-        self.data.set(data);
     }
 
     /// The open dialog, for the message loop's `IsDialogMessageW`; invalid when none is.
@@ -76,7 +77,7 @@ impl FindState {
     /// Whether the notification's `lparam` is our own FINDREPLACEW: another process can
     /// post the registered message with any lparam, and it is about to be dereferenced.
     pub(super) fn is_ours(&self, lparam: LPARAM) -> bool {
-        let ours = unsafe { &raw const (*self.data.get()).fr };
+        let ours = unsafe { &raw const (*self.data.as_ptr()).fr };
         lparam.0 as *const FINDREPLACEW == ours
     }
 }
@@ -106,7 +107,7 @@ impl App {
         // invalidated (under the aliasing rules) by the next read of the same memory, after
         // which the dialog's writes are undefined behaviour. Raw pointers from the one
         // allocation are all of equal standing.
-        let data = self.find.data.get();
+        let data = self.find.data.as_ptr();
         const BUF: usize = 512;
         // Seed the search box with a short single-line selection.
         // Without the text the dialog opens unseeded, with the previous search string.
@@ -166,7 +167,7 @@ impl App {
         // dialog (or show_find) can rewrite FindData. Read through the raw pointer, never
         // a reference (see show_find).
         let (flags, query, replacement): (FINDREPLACE_FLAGS, Vec<u16>, Vec<u16>) = unsafe {
-            let data = self.find.data.get();
+            let data = self.find.data.as_ptr();
             let (find, replace) = ((&raw const (*data).find).read(), (&raw const (*data).replace).read());
             let cut = |b: &[u16]| b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec();
             ((*data).fr.Flags, cut(&find), cut(&replace))
@@ -197,8 +198,16 @@ impl App {
         if flags.contains(FR_REPLACEALL) {
             let Ok(text) = editor.text().inspect_err(|e| log::error("find_or_replace", e)) else { return };
             let matches = search::find_all(&text, &query, case, whole);
-            let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
+            if matches.is_empty() {
                 self.find_message_box(modal, "一致する文字列が見つかりませんでした");
+                return;
+            }
+            // `None` from here on is find_all's list not fitting the text it came from: a
+            // bug, not "not found": it is recorded, nothing is replaced, and the dialog says
+            // so (like its other outcomes) rather than leaving the click unanswered.
+            let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
+                log::error("find_or_replace", "replace_all refused the match list find_all returned");
+                self.find_message_box(modal, "置換できませんでした");
                 return;
             };
             // One replacement over the span covering every match: one undo step, one
@@ -234,5 +243,21 @@ impl App {
             Some(i) => self.select_and_reveal(i, query.len()),
             None => self.find_message_box(modal, "見つかりませんでした"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The data exists from the start: a notification checked before `init` (or with
+    /// `init` never run) compares against a real allocation, never a null one.
+    #[test]
+    fn the_data_is_there_before_init() {
+        let find = FindState::default();
+        assert!(!find.is_ours(LPARAM(0)), "a null lparam is not ours");
+        let ours = unsafe { &raw const (*find.data.as_ptr()).fr };
+        assert!(find.is_ours(LPARAM(ours as isize)));
+        assert!(!find.is_ours(LPARAM(ours as isize + 1)));
     }
 }

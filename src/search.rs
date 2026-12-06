@@ -32,10 +32,12 @@ fn is_word_char(c: Option<char>) -> bool {
 }
 
 /// The character ending just before `pos` / starting at `pos`, reading a surrogate pair
-/// as one character (a lone surrogate reads as none).
+/// as one character (a lone surrogate reads as none). Any `pos`: past the end there is
+/// none.
 fn char_before(text: &[u16], pos: usize) -> Option<char> {
-    let from = if pos >= 2 && (0xDC00..0xE000).contains(&text[pos - 1]) { pos - 2 } else { pos.checked_sub(1)? };
-    char::decode_utf16(text[from..pos].iter().copied()).last()?.ok()
+    let low = (0xDC00..0xE000).contains(text.get(pos.checked_sub(1)?)?);
+    let from = if pos >= 2 && low { pos - 2 } else { pos - 1 };
+    char::decode_utf16(text.get(from..pos)?.iter().copied()).last()?.ok()
 }
 
 fn char_at(text: &[u16], pos: usize) -> Option<char> {
@@ -98,6 +100,7 @@ fn failure_table(query: &[u16]) -> Vec<usize> {
 
 /// Whether `text[start..start + len]` is exactly a match `find_all` would report with
 /// these options — what the Replace button replaces, so it honours "whole word" too.
+/// Any `start` and `len`: a range outside the text is no match.
 pub fn is_match_at(
     text: &[u16],
     start: usize,
@@ -106,11 +109,12 @@ pub fn is_match_at(
     case_sensitive: bool,
     whole_word: bool,
 ) -> bool {
-    let end = start + len;
+    let Some((end, selected)) = start.checked_add(len).and_then(|end| Some((end, text.get(start..end)?))) else {
+        return false;
+    };
     len == query.len()
-        && end <= text.len()
         && !query.is_empty()
-        && *folded(&text[start..end], case_sensitive) == *folded(query, case_sensitive)
+        && *folded(selected, case_sensitive) == *folded(query, case_sensitive)
         && (!whole_word || is_whole_word(text, start, end))
 }
 
@@ -126,23 +130,30 @@ pub fn previous(matches: &[usize], from: usize) -> Option<usize> {
 
 /// `text` with every match replaced, plus the replaced span `(start, old_end, new_text)`
 /// covering first to last match — so the whole operation is one edit, one undo step.
+///
+/// `None` when there is no match, and when `matches` is not what `find_all` returns for
+/// `text` and a query of `query_len` units (ascending, non-overlapping, inside `text`,
+/// `query_len` > 0): a list made from other text or another query would replace the
+/// wrong ranges, and slicing by it could panic.
 pub fn replace_all(
     text: &[u16],
     matches: &[usize],
     query_len: usize,
     replacement: &[u16],
 ) -> Option<(usize, usize, Vec<u16>)> {
-    let (&first, &last) = (matches.first()?, matches.last()?);
-    let end = last + query_len;
+    if query_len == 0 {
+        return None;
+    }
+    let &first = matches.first()?;
     let mut out = Vec::new();
     let mut cursor = first;
     for &m in matches {
-        out.extend_from_slice(&text[cursor..m]);
+        // `get` refuses `m < cursor` (out of order or overlapping) and anything past the end.
+        out.extend_from_slice(text.get(cursor..m)?);
         out.extend_from_slice(replacement);
-        cursor = m + query_len;
+        cursor = m.checked_add(query_len).filter(|&end| end <= text.len())?;
     }
-    out.extend_from_slice(&text[cursor..end]);
-    Some((first, end, out))
+    Some((first, cursor, out))
 }
 
 #[cfg(test)]
@@ -243,5 +254,45 @@ mod tests {
         let (s, e, new) = replace_all(&t, &m, 1, &w("+=")).unwrap();
         assert_eq!((s, e), (1, 4));
         assert_eq!(String::from_utf16_lossy(&new), "+=b+=");
+    }
+
+    /// A match list `find_all` could not have produced (stale, out of order, or for
+    /// another query) is refused, not sliced: a panic here would abort the process from
+    /// inside a window procedure.
+    #[test]
+    fn replace_all_refuses_a_broken_match_list() {
+        let t = w("a-b-c");
+        let r = w("+");
+        assert_eq!(replace_all(&t, &[3, 1], 1, &r), None, "not ascending");
+        assert_eq!(replace_all(&t, &[1, 2], 2, &r), None, "overlapping");
+        assert_eq!(replace_all(&t, &[1, 1], 1, &r), None, "repeated");
+        assert_eq!(replace_all(&t, &[4], 2, &r), None, "runs past the end");
+        assert_eq!(replace_all(&t, &[9], 1, &r), None, "starts past the end");
+        assert_eq!(replace_all(&t, &[usize::MAX], 1, &r), None, "overflows");
+        assert_eq!(replace_all(&t, &[1], 0, &r), None, "empty query");
+        assert_eq!(replace_all(&t, &[], 1, &r), None, "no match");
+        // Adjacent matches are not overlapping, and the last may end at the text's end.
+        let (s, e, new) = replace_all(&w("--"), &[0, 1], 1, &r).unwrap();
+        assert_eq!((s, e, String::from_utf16_lossy(&new).as_str()), (0, 2, "++"));
+        assert_eq!(replace_all(&t, &[4], 1, &r).map(|(s, e, _)| (s, e)), Some((4, 5)));
+    }
+
+    #[test]
+    fn a_selection_out_of_any_range_is_no_match() {
+        let t = w("cat");
+        assert!(!is_match_at(&t, usize::MAX, 3, &w("cat"), false, false));
+        assert!(!is_match_at(&t, 1, usize::MAX, &w("cat"), false, false));
+        assert!(!is_match_at(&t, usize::MAX, 3, &w("cat"), false, true));
+    }
+
+    /// The word-boundary readers take any position, like `char_at` already did.
+    #[test]
+    fn the_characters_beside_any_position_read_without_panicking() {
+        let t = w("ab");
+        assert_eq!(char_before(&t, 5), None);
+        assert_eq!(char_before(&t, usize::MAX), None);
+        assert_eq!(char_before(&t, 2), Some('b'));
+        assert_eq!(char_at(&t, 5), None);
+        assert!(is_whole_word(&t, 7, 9));
     }
 }
