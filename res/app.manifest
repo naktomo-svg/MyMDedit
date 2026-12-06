@@ -12,6 +12,18 @@
     </dependentAssembly>
   </dependency>
 
+  <!-- Run as the user who started it, never elevated. Written here because this file is
+       embedded through app.rc, so the linker does not add its default asInvoker; without
+       a level, a 32-bit build would run with UAC file virtualization (saves under
+       Program Files silently redirected to the VirtualStore). -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
