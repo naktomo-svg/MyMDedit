@@ -429,8 +429,17 @@ pub fn error_once(context: &str, what: &str, message: impl std::fmt::Display) {
 /// Whether `context` at `what` has not been recorded before (on this thread: painting is
 /// on the UI thread); from now on it has.
 fn first_report(context: &str, what: &str) -> bool {
-    thread_local!(static REPORTED: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default());
     REPORTED.with_borrow_mut(|reported| reported.insert((context.to_owned(), what.to_owned())))
+}
+
+thread_local!(static REPORTED: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default());
+
+/// Whether `error_once` has recorded `context` at `what` on this thread: lets a test check
+/// that a failure on a paint or layout path goes through it (each test runs on its own
+/// thread, so this sees only what that test did).
+#[cfg(test)]
+pub fn reported_once(context: &str, what: &str) -> bool {
+    REPORTED.with_borrow(|reported| reported.contains(&(context.to_owned(), what.to_owned())))
 }
 
 /// A created font, or the failure logged (a null HFONT makes the control fall back to

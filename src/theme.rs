@@ -299,15 +299,17 @@ pub fn set_control_theme(hwnd: HWND, dark: bool, dark_class: &str) {
     }
 }
 
+/// Fills `rect` with `color`. Called many times on every paint, so a failure, which tends
+/// to repeat on every paint after, is recorded once (`win::error_once`).
 pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF) {
     unsafe {
         let brush = CreateSolidBrush(color);
         if brush.is_invalid() {
-            crate::log::error("fill", "CreateSolidBrush failed (out of GDI objects?)");
+            crate::win::error_once("CreateSolidBrush", "fill", "no brush (out of GDI objects?)");
             return;
         }
         if FillRect(hdc, rect, brush) == 0 {
-            crate::log::error("FillRect", windows::core::Error::from_thread());
+            crate::win::error_once("FillRect", "fill", windows::core::Error::from_thread());
         }
         let _ = DeleteObject(HGDIOBJ(brush.0));
     }
@@ -374,6 +376,9 @@ fn menu_bar_bottom_line(hwnd: HWND) -> windows::core::Result<RECT> {
 
 /// Paints the menu bar in `palette` when it is dark. Returns `Some` when the message
 /// was fully handled.
+///
+/// Every message here comes on each redraw of the bar or the frame, so a failure is
+/// recorded once (`win::error_once`), not on every redraw.
 pub fn handle_menu_bar_message(
     hwnd: HWND,
     msg: u32,
@@ -397,7 +402,7 @@ pub fn handle_menu_bar_message(
                     }
                     // Unpainted is worse than light: let the default painting draw it.
                     Err(e) => {
-                        crate::log::error("menu_bar_rect", &e);
+                        crate::win::error_once("menu_bar_rect", "menu bar", e);
                         None
                     }
                 }
@@ -415,7 +420,7 @@ pub fn handle_menu_bar_message(
                 // Without its text the item would be painted as an empty box: like the
                 // bar above, it is left to the default painting instead.
                 if let Err(e) = GetMenuItemInfoW(item.um.hmenu, item.umi.position as u32, true, &mut mii) {
-                    crate::log::error("GetMenuItemInfoW", &e);
+                    crate::win::error_once("GetMenuItemInfoW", "menu bar item", e);
                     return None;
                 }
                 let text_len = buf.iter().position(|&c| c == 0).unwrap_or(0);
@@ -452,17 +457,17 @@ pub fn handle_menu_bar_message(
                 let line = match menu_bar_bottom_line(hwnd) {
                     Ok(line) => line,
                     Err(e) => {
-                        crate::log::error("menu_bar_bottom_line", &e);
+                        crate::win::error_once("menu_bar_bottom_line", "menu bar bottom line", e);
                         return Some(result);
                     }
                 };
                 let hdc = GetWindowDC(Some(hwnd));
                 if hdc.is_invalid() {
-                    crate::log::error("GetWindowDC", "no DC for the menu bar's bottom line");
+                    crate::win::error_once("GetWindowDC", "menu bar bottom line", "no DC to paint with");
                 } else {
                     fill(hdc, &line, palette.window_bg);
                     if ReleaseDC(Some(hwnd), hdc) == 0 {
-                        crate::log::error("ReleaseDC", "the menu bar's window DC was not released");
+                        crate::win::error_once("ReleaseDC", "menu bar bottom line", "the window DC was not released");
                     }
                 }
                 Some(result)
@@ -505,6 +510,33 @@ mod tests {
             HFONT::default(),
         );
         assert_eq!(r, None);
+        // Painted again on every redraw of the bar: recorded once, not each time.
+        assert!(crate::win::reported_once("GetMenuItemInfoW", "menu bar item"));
+    }
+
+    /// The bar of a window that is gone cannot be placed: left to the default painting,
+    /// and recorded once rather than on every redraw of the bar.
+    #[test]
+    fn an_unplaced_menu_bar_is_left_to_the_default_painting() {
+        let um = UahMenu { hmenu: HMENU::default(), hdc: HDC::default(), flags: 0 };
+        let r = handle_menu_bar_message(
+            HWND(0x7FFF_0000 as *mut _),
+            WM_UAHDRAWMENU,
+            WPARAM(0),
+            LPARAM(&raw const um as isize),
+            &Palette::new(true),
+            HFONT::default(),
+        );
+        assert_eq!(r, None);
+        assert!(crate::win::reported_once("menu_bar_rect", "menu bar"));
+    }
+
+    /// `fill` runs many times on every paint: a failure is recorded once, not each time.
+    #[test]
+    fn a_fill_failure_is_recorded_once() {
+        // No DC to fill: FillRect fails.
+        fill(HDC::default(), &RECT { left: 0, top: 0, right: 10, bottom: 10 }, COLORREF(0));
+        assert!(crate::win::reported_once("FillRect", "fill"));
     }
 
     #[test]

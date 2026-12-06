@@ -320,12 +320,15 @@ impl Editor {
     }
 
     /// Inset the text from the control's edges by `padding` device pixels.
+    ///
+    /// Called on every layout (each step of a resize), so a failure is recorded once
+    /// (`win::error_once`), not on every layout.
     pub fn set_padding(&self, padding: i32) {
         let mut rc = RECT::default();
         if let Err(e) = unsafe { GetClientRect(self.0, &mut rc) } {
             // An all-zero rectangle would shrink the text area to a single pixel; the
             // previous one is the better thing to keep.
-            crate::log::error("set_padding GetClientRect", &e);
+            crate::win::error_once("GetClientRect", "editor padding", e);
             return;
         }
         let inner = RECT {
@@ -358,6 +361,15 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    /// `set_padding` runs on every layout (each resize step): a failure there repeats with
+    /// it, so it is recorded once (`win::error_once`), not on every layout.
+    #[test]
+    fn a_padding_failure_is_recorded_once() {
+        let gone = super::Editor(windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _));
+        gone.set_padding(16);
+        assert!(crate::win::reported_once("GetClientRect", "editor padding"));
     }
 
     #[test]
