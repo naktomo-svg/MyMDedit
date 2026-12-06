@@ -1383,15 +1383,20 @@ impl App {
         unsafe { SetBkMode(hdc, TRANSPARENT) };
 
         // Toolbar + its bottom border + the separator before the buttons.
-        fill(hdc, &layout.toolbar, palette.window_bg);
+        fill(hdc, &layout.toolbar, palette.window_bg, "toolbar");
         let border = RECT { top: layout.toolbar.bottom - 1, ..layout.toolbar };
-        fill(hdc, &border, palette.divider);
+        fill(hdc, &border, palette.divider, "toolbar border");
         let sep_h = s(20);
         let sep_top = (layout.toolbar.bottom - sep_h) / 2;
-        fill(hdc, &RECT { left: s(8), top: sep_top, right: s(8) + s(1), bottom: sep_top + sep_h }, palette.divider);
+        fill(
+            hdc,
+            &RECT { left: s(8), top: sep_top, right: s(8) + s(1), bottom: sep_top + sep_h },
+            palette.divider,
+            "toolbar separator",
+        );
 
         if let Some(text) = error {
-            fill(hdc, &layout.error, palette.error_bg);
+            fill(hdc, &layout.error, palette.error_bg, "error banner");
             {
                 let _font = win::select_font(hdc, ui.fonts.icon, "error banner icon");
                 unsafe { SetTextColor(hdc, palette.error_icon) };
@@ -1417,12 +1422,12 @@ impl App {
             win::draw_text(hdc, &mut buf, &mut rc, flags, "error banner");
         }
 
-        fill(hdc, &layout.divider, palette.divider);
+        fill(hdc, &layout.divider, palette.divider, "divider");
         // Under the WebView until it exists (and if it never does).
-        fill(hdc, &layout.preview, palette.editor_bg);
+        fill(hdc, &layout.preview, palette.editor_bg, "preview background");
 
-        fill(hdc, &layout.footer, palette.footer_bg);
-        fill(hdc, &RECT { bottom: layout.footer.top + 1, ..layout.footer }, palette.divider);
+        fill(hdc, &layout.footer, palette.footer_bg, "footer");
+        fill(hdc, &RECT { bottom: layout.footer.top + 1, ..layout.footer }, palette.divider, "footer border");
         {
             let _font = win::select_font(hdc, ui.fonts.ui, "footer");
             unsafe { SetTextColor(hdc, palette.text) };
@@ -1465,7 +1470,7 @@ impl App {
             base
         };
         let s = |v: i32| scale(v, ui.dpi);
-        fill(dis.hDC, &dis.rcItem, bg);
+        fill(dis.hDC, &dis.rcItem, bg, "toolbar button");
 
         let (label, font, dropdown) = if is_error_close {
             ("\u{E711}", ButtonFont::Icon, false)

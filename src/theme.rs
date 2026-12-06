@@ -300,8 +300,12 @@ pub fn set_control_theme(hwnd: HWND, dark: bool, dark_class: &str) {
 }
 
 /// Fills `rect` with `color`. Called many times on every paint, so a failure, which tends
-/// to repeat on every paint after, is recorded once (`win::error_once`).
-pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF) {
+/// to repeat on every paint after, is recorded once (`win::error_once`) for `what`, the
+/// place filled: one place's failure (a DC of its own) does not hide another's.
+///
+/// A brush that cannot be created is the whole process running out of GDI objects, not
+/// something about one place, so it is recorded once under a single key.
+pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF, what: &str) {
     unsafe {
         let brush = CreateSolidBrush(color);
         if brush.is_invalid() {
@@ -309,10 +313,23 @@ pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF) {
             return;
         }
         if FillRect(hdc, rect, brush) == 0 {
-            crate::win::error_once("FillRect", "fill", windows::core::Error::from_thread());
+            crate::win::error_once("FillRect", what, windows::core::Error::from_thread());
         }
         let _ = DeleteObject(HGDIOBJ(brush.0));
     }
+}
+
+/// Paints `hwnd`'s whole client area with `color`, for its `WM_ERASEBKGND` (`hdc` is
+/// that message's wparam). Runs on every erase, so a failure is recorded once
+/// (`win::error_once`) as `what`. A client area that cannot be read is left unpainted
+/// rather than filled from a zeroed rectangle.
+pub fn erase_background(hwnd: HWND, hdc: HDC, color: COLORREF, what: &str) {
+    let mut rc = RECT::default();
+    if let Err(e) = unsafe { GetClientRect(hwnd, &mut rc) } {
+        crate::win::error_once("GetClientRect", what, e);
+        return;
+    }
+    fill(hdc, &rc, color, what);
 }
 
 // ---- Menu bar painting (dark mode only) -------------------------------------------
@@ -397,7 +414,7 @@ pub fn handle_menu_bar_message(
                 let um = crate::win::lparam_ref::<UahMenu>(lparam)?;
                 match menu_bar_rect_in_window(hwnd) {
                     Ok(r) => {
-                        fill(um.hdc, &r, palette.window_bg);
+                        fill(um.hdc, &r, palette.window_bg, "menu bar");
                         Some(LRESULT(0))
                     }
                     // Unpainted is worse than light: let the default painting draw it.
@@ -434,7 +451,7 @@ pub fn handle_menu_bar_message(
                     palette.text
                 };
                 let mut rc = item.dis.rcItem;
-                fill(item.um.hdc, &rc, bg);
+                fill(item.um.hdc, &rc, bg, "menu bar item");
                 // A font that could not be selected (a null menu font) leaves the DC's
                 // own: the text is still drawn, in the wrong face rather than not at all.
                 // A null one is not logged again on every paint (`win::select_font`).
@@ -465,7 +482,7 @@ pub fn handle_menu_bar_message(
                 if hdc.is_invalid() {
                     crate::win::error_once("GetWindowDC", "menu bar bottom line", "no DC to paint with");
                 } else {
-                    fill(hdc, &line, palette.window_bg);
+                    fill(hdc, &line, palette.window_bg, "menu bar bottom line");
                     if ReleaseDC(Some(hwnd), hdc) == 0 {
                         crate::win::error_once("ReleaseDC", "menu bar bottom line", "the window DC was not released");
                     }
@@ -531,12 +548,29 @@ mod tests {
         assert!(crate::win::reported_once("menu_bar_rect", "menu bar"));
     }
 
-    /// `fill` runs many times on every paint: a failure is recorded once, not each time.
+    /// `fill` runs many times on every paint: a failure is recorded once, not each time,
+    /// under the place it was filling for, so that one place's failure does not hide
+    /// another's.
     #[test]
-    fn a_fill_failure_is_recorded_once() {
+    fn a_fill_failure_is_recorded_once_per_place() {
         // No DC to fill: FillRect fails.
-        fill(HDC::default(), &RECT { left: 0, top: 0, right: 10, bottom: 10 }, COLORREF(0));
-        assert!(crate::win::reported_once("FillRect", "fill"));
+        let rect = RECT { left: 0, top: 0, right: 10, bottom: 10 };
+        fill(HDC::default(), &rect, COLORREF(0), "first place");
+        assert!(crate::win::reported_once("FillRect", "first place"));
+        assert!(!crate::win::reported_once("FillRect", "second place"));
+        fill(HDC::default(), &rect, COLORREF(0), "second place");
+        assert!(crate::win::reported_once("FillRect", "second place"));
+    }
+
+    /// A dialog's background is erased on every repaint: a client area that cannot be read
+    /// is recorded once, not on each erase.
+    #[test]
+    fn an_unreadable_background_is_recorded_once() {
+        let gone = HWND(0x7FFF_0000 as *mut _);
+        erase_background(gone, HDC::default(), COLORREF(0), "some dialog background");
+        assert!(crate::win::reported_once("GetClientRect", "some dialog background"));
+        // Nothing is filled from the zeroed rectangle.
+        assert!(!crate::win::reported_once("FillRect", "some dialog background"));
     }
 
     #[test]
