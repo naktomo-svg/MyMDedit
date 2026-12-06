@@ -501,7 +501,8 @@ fn save_atomic_with(
             file.sync_all()?;
         }
         // Nobody else knows the temp file's name, so this is the version we wrote.
-        let written = stamp(&temp).inspect_err(|e| log::error("save_atomic stamp", e)).ok();
+        let written =
+            stamp(&temp).inspect_err(|e| log::error(&format!("save_atomic stamp({})", temp.display()), e)).ok();
         swapping = true;
         if existed {
             swap_into_place(&full, &temp, &backup, ops)?
@@ -547,7 +548,9 @@ fn save_atomic_with(
 ///
 /// `None` (logged) when that cannot be settled; the caller tells the user the check is off.
 fn stamp_after_swap(full: &Path, bytes: &[u8], written: Option<FileStamp>) -> Option<FileStamp> {
-    let now = stamp(full).inspect_err(|e| log::error("save_atomic stamp after the swap", e)).ok()?;
+    let now = stamp(full)
+        .inspect_err(|e| log::error(&format!("save_atomic stamp after the swap({})", full.display()), e))
+        .ok()?;
     if written == Some(now) {
         return Some(now);
     }
@@ -557,7 +560,7 @@ fn stamp_after_swap(full: &Path, bytes: &[u8], written: Option<FileStamp>) -> Op
         Ok(_) => written,
         Err(e) if e.kind() == io::ErrorKind::FileTooLarge => written,
         Err(e) => {
-            log::error("save_atomic read back", &e);
+            log::error(&format!("save_atomic read back({})", full.display()), &e);
             None
         }
     }
