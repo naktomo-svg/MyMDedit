@@ -151,6 +151,42 @@ impl Preview {
         self.pending_self
     }
 
+    /// Whether the controller of start `generation` may still become the preview's: not
+    /// after a stop (which is never undone), nor once a newer start or a close has
+    /// superseded it.
+    fn admit(&self, generation: u32) -> Result<(), ConfigureError> {
+        if self.stopped {
+            return Err(ConfigureError::Stopped);
+        }
+        if generation != self.generation {
+            return Err(ConfigureError::Superseded);
+        }
+        Ok(())
+    }
+
+    /// Makes a fully protected controller the preview's, deciding `admit` in the same
+    /// borrow that sets `ready` — not on an answer from before WebView2 was called. The
+    /// controller it replaces, for the caller to close outside the borrow.
+    fn install(
+        &mut self,
+        controller: &ICoreWebView2Controller,
+        webview: ICoreWebView2,
+        generation: u32,
+    ) -> Result<Option<ICoreWebView2Controller>, ConfigureError> {
+        self.admit(generation)?;
+        self.ready = Some(webview);
+        Ok(self.controller.replace(controller.clone()))
+    }
+
+    /// Stops the preview for good (`stop_preview`). Whether this is the first stop: only
+    /// that one hides the preview and tells the user — a hostile document can make a
+    /// protection fail once per request, and each would otherwise raise the banner again
+    /// (after the user dismissed it, too) and post another close.
+    fn stop(&mut self) -> bool {
+        self.ready = None;
+        !std::mem::replace(&mut self.stopped, true)
+    }
+
     /// A navigation we counted will never reach the guard (NavigateToString failed).
     /// Never below zero: a reset in between may already have dropped the count.
     fn take_back_permission(&mut self) {
@@ -368,12 +404,15 @@ const STOPPED: &str = "プレビューの安全確認に失敗したため、プ
 /// loaded, and the preview is hidden so whatever got through cannot be seen or used.
 /// Should even hiding fail, the controller is closed, taking the content with it —
 /// from the main window's message, as this runs inside a WebView2 handler.
+/// Only the first call acts; later ones are logged (`Preview::stop`).
 fn stop_preview(context: &str, e: &windows::core::Error) {
     let app = app();
     let controller = {
         let mut p = app.preview.borrow_mut();
-        p.ready = None;
-        p.stopped = true;
+        if !p.stop() {
+            log::error(context, format!("preview already stopped: {e}"));
+            return;
+        }
         p.controller.clone()
     };
     if let Some(c) = controller
@@ -571,11 +610,6 @@ fn configure(
 }
 
 /// Every setting and handler the preview's security rests on, before anything is shown.
-// Each handler keeps its own `unsafe` around the calls it makes: a closure runs long after
-// the enclosing block, so that is where its FFI calls are, whatever rustc decides about
-// nesting (it started flagging them when `configure` got its own error type, though
-// nothing about them changed).
-#[allow(unused_unsafe)]
 fn install_protections(
     controller: &ICoreWebView2Controller,
     env: &ICoreWebView2Environment,
@@ -620,197 +654,178 @@ fn install_protections(
                 "ICoreWebView2Controller4 unavailable; a file dropped on the preview is left to the navigation guard",
             );
         }
+    }
 
-        let mut token = 0i64;
-        webview.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let allow = allow_navigation(&args).unwrap_or_else(|e| {
-                    // WebView2 ignores a handler's error and lets the navigation proceed,
-                    // so an early `?` here would fail open.
-                    log::error("PreviewNavigationBlocked", format!("could not inspect navigation, cancelling: {e}"));
-                    false
-                });
-                if !allow && let Err(e) = unsafe { args.SetCancel(true) } {
-                    stop_preview("PreviewNavigationGuard", &e);
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
+    // Each handler is built outside any `unsafe` block and registered in one of its own:
+    // a closure runs long after its enclosing block, so the FFI calls it makes carry their
+    // own `unsafe`, and an outer block around it would make rustc call those unnecessary.
+    let mut token = 0i64;
+    let navigation_starting = NavigationStartingEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let allow = allow_navigation(&args).unwrap_or_else(|e| {
+            // WebView2 ignores a handler's error and lets the navigation proceed,
+            // so an early `?` here would fail open.
+            log::error("PreviewNavigationBlocked", format!("could not inspect navigation, cancelling: {e}"));
+            false
+        });
+        if !allow && let Err(e) = unsafe { args.SetCancel(true) } {
+            stop_preview("PreviewNavigationGuard", &e);
+        }
+        Ok(())
+    }));
+    unsafe { webview.add_NavigationStarting(&navigation_starting, &mut token)? };
 
-        // The only layer that stops traffic (see the module comment). Every request on a
-        // network scheme is filtered, from every source, and anything not allowed gets a
-        // local 403 instead of going out.
-        if let Ok(wv22) = webview.cast::<ICoreWebView2_22>() {
+    // The only layer that stops traffic (see the module comment). Every request on a
+    // network scheme is filtered, from every source, and anything not allowed gets a
+    // local 403 instead of going out.
+    if let Ok(wv22) = webview.cast::<ICoreWebView2_22>() {
+        unsafe {
             wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
                 w!("*"),
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                 COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-            )?;
-        } else {
-            log::error(
-                "ConfigureWebView2",
-                "ICoreWebView2_22 unavailable; request filter covers document requests only",
-            );
-            webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
-        }
-        let env = env.clone();
-        webview.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let allow = allow_request(&args).unwrap_or_else(|e| {
-                    log::error("PreviewRequestBlocked", format!("could not inspect request, blocking: {e}"));
-                    false
-                });
-                if !allow {
-                    let blocked = unsafe {
-                        env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))
-                            .and_then(|response| args.SetResponse(&response))
-                    };
-                    if let Err(e) = blocked {
-                        stop_preview("PreviewRequestFilter", &e);
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        // Frame navigations never reach NavigationStarting. Nothing this app renders
-        // needs a frame, so none may navigate.
-        webview.add_FrameNavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                if enforce("PreviewFrameNavigationGuard", unsafe { args.SetCancel(true) }) {
-                    let uri = event_uri(|uri| unsafe { args.Uri(uri) });
-                    log::error("PreviewFrameNavigationBlocked", format!("blocked frame navigation to {uri}"));
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        // `<a href="data:…" download>` starts a download without any NavigationStarting
-        // and, for file types the runtime does not warn about, saves it to the user's
-        // Downloads folder unasked. Required, not best-effort: nothing else sees this
-        // path, so a runtime without the event must not show the preview at all.
-        webview.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
-            &DownloadStartingEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                if enforce("PreviewDownloadGuard", unsafe { args.SetCancel(true).and_then(|()| args.SetHandled(true)) })
-                {
-                    log::error("PreviewDownloadBlocked", "blocked a download");
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        // An https image is the one request allowed out, and its server can ask for a
-        // client certificate; unhandled, WebView2 shows the certificate picker, and the
-        // one the user picks (a corporate certificate names its owner) goes to the
-        // document's author. Required for the same reason as DownloadStarting.
-        webview.cast::<ICoreWebView2_5>()?.add_ClientCertificateRequested(
-            &ClientCertificateRequestedEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                if enforce("PreviewClientCertificateGuard", unsafe { args.SetCancel(true) }) {
-                    log::error("PreviewClientCertificateBlocked", "refused a client certificate request");
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        // Ctrl/Shift/middle-click, target="_blank" and the context menu's "open in new
-        // window" bypass NavigationStarting entirely: WebView2 opens a popup that inherits
-        // neither IsScriptEnabled=false nor the CSP. Never let one be created.
-        webview.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                if enforce("PreviewNewWindowGuard", unsafe { args.SetHandled(true) }) {
-                    let uri = event_uri(|uri| unsafe { args.Uri(uri) });
-                    log::error("PreviewNewWindowBlocked", format!("blocked new window for {uri}"));
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        // mailto:, ms-settings: and other OS protocols leave through this event, which a
-        // navigation that slipped into the counter's window would otherwise reach.
-        if let Ok(wv18) = webview.cast::<ICoreWebView2_18>() {
-            wv18.add_LaunchingExternalUriScheme(
-                &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    if enforce("PreviewExternalSchemeGuard", unsafe { args.SetCancel(true) }) {
-                        log::error("PreviewExternalSchemeBlocked", "blocked an external URI scheme launch");
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-        } else {
-            log::error(
-                "ConfigureWebView2",
-                "ICoreWebView2_18 unavailable; external URI schemes are stopped by the navigation guard alone",
-            );
-        }
-
-        // The other way an https image's server can ask the user for something: a 401
-        // with Basic/NTLM authentication. Unhandled, the runtime decides whether to show a
-        // credential prompt — answered, the user's name and password would go to the
-        // document's author. Refused like the client certificate above.
-        if let Ok(wv10) = webview.cast::<ICoreWebView2_10>() {
-            wv10.add_BasicAuthenticationRequested(
-                &BasicAuthenticationRequestedEventHandler::create(Box::new(|_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    if enforce("PreviewBasicAuthenticationGuard", unsafe { args.SetCancel(true) }) {
-                        let uri = event_uri(|uri| unsafe { args.Uri(uri) });
-                        log::error("PreviewBasicAuthenticationBlocked", format!("refused authentication for {uri}"));
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-        } else {
-            log::error(
-                "ConfigureWebView2",
-                "ICoreWebView2_10 unavailable; authentication requests are left to the runtime",
-            );
-        }
-
-        webview.add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else { return Ok(()) };
-                // WebView2 drops a handler's Err without a word; a failure here would stop
-                // crash recovery silently, so it is logged instead.
-                log::if_err("PreviewProcessFailed", on_process_failed_event(&args, generation));
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        webview.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                log::if_err("PreviewNavigationCompleted", on_navigation_completed(&args));
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        // Keyboard focus inside the WebView never reaches the main window's accelerator
-        // table, so forward the app's shortcuts from here.
-        controller.add_AcceleratorKeyPressed(
-            &AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                log::if_err("PreviewAcceleratorKeyPressed", on_accelerator_key(&args));
-                Ok(())
-            })),
-            &mut token,
-        )?;
+            )?
+        };
+    } else {
+        log::error("ConfigureWebView2", "ICoreWebView2_22 unavailable; request filter covers document requests only");
+        unsafe { webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)? };
     }
+    let env = env.clone();
+    let web_resource_requested = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let allow = allow_request(&args).unwrap_or_else(|e| {
+            log::error("PreviewRequestBlocked", format!("could not inspect request, blocking: {e}"));
+            false
+        });
+        if !allow {
+            let blocked = unsafe {
+                env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))
+                    .and_then(|response| args.SetResponse(&response))
+            };
+            if let Err(e) = blocked {
+                stop_preview("PreviewRequestFilter", &e);
+            }
+        }
+        Ok(())
+    }));
+    unsafe { webview.add_WebResourceRequested(&web_resource_requested, &mut token)? };
+
+    // Frame navigations never reach NavigationStarting. Nothing this app renders
+    // needs a frame, so none may navigate.
+    let frame_navigation_starting = NavigationStartingEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        if enforce("PreviewFrameNavigationGuard", unsafe { args.SetCancel(true) }) {
+            let uri = event_uri(|uri| unsafe { args.Uri(uri) });
+            log::error("PreviewFrameNavigationBlocked", format!("blocked frame navigation to {uri}"));
+        }
+        Ok(())
+    }));
+    unsafe { webview.add_FrameNavigationStarting(&frame_navigation_starting, &mut token)? };
+
+    // `<a href="data:…" download>` starts a download without any NavigationStarting
+    // and, for file types the runtime does not warn about, saves it to the user's
+    // Downloads folder unasked. Required, not best-effort: nothing else sees this
+    // path, so a runtime without the event must not show the preview at all.
+    let download_starting = DownloadStartingEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        if enforce("PreviewDownloadGuard", unsafe { args.SetCancel(true).and_then(|()| args.SetHandled(true)) }) {
+            log::error("PreviewDownloadBlocked", "blocked a download");
+        }
+        Ok(())
+    }));
+    let wv4 = webview.cast::<ICoreWebView2_4>()?;
+    unsafe { wv4.add_DownloadStarting(&download_starting, &mut token)? };
+
+    // An https image is the one request allowed out, and its server can ask for a
+    // client certificate; unhandled, WebView2 shows the certificate picker, and the
+    // one the user picks (a corporate certificate names its owner) goes to the
+    // document's author. Required for the same reason as DownloadStarting.
+    let client_certificate_requested = ClientCertificateRequestedEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        if enforce("PreviewClientCertificateGuard", unsafe { args.SetCancel(true) }) {
+            log::error("PreviewClientCertificateBlocked", "refused a client certificate request");
+        }
+        Ok(())
+    }));
+    let wv5 = webview.cast::<ICoreWebView2_5>()?;
+    unsafe { wv5.add_ClientCertificateRequested(&client_certificate_requested, &mut token)? };
+
+    // Ctrl/Shift/middle-click, target="_blank" and the context menu's "open in new
+    // window" bypass NavigationStarting entirely: WebView2 opens a popup that inherits
+    // neither IsScriptEnabled=false nor the CSP. Never let one be created.
+    let new_window_requested = NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        if enforce("PreviewNewWindowGuard", unsafe { args.SetHandled(true) }) {
+            let uri = event_uri(|uri| unsafe { args.Uri(uri) });
+            log::error("PreviewNewWindowBlocked", format!("blocked new window for {uri}"));
+        }
+        Ok(())
+    }));
+    unsafe { webview.add_NewWindowRequested(&new_window_requested, &mut token)? };
+
+    // mailto:, ms-settings: and other OS protocols leave through this event, which a
+    // navigation that slipped into the counter's window would otherwise reach.
+    if let Ok(wv18) = webview.cast::<ICoreWebView2_18>() {
+        let launching_external_uri_scheme = LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+            let Some(args) = args else { return Ok(()) };
+            if enforce("PreviewExternalSchemeGuard", unsafe { args.SetCancel(true) }) {
+                log::error("PreviewExternalSchemeBlocked", "blocked an external URI scheme launch");
+            }
+            Ok(())
+        }));
+        unsafe { wv18.add_LaunchingExternalUriScheme(&launching_external_uri_scheme, &mut token)? };
+    } else {
+        log::error(
+            "ConfigureWebView2",
+            "ICoreWebView2_18 unavailable; external URI schemes are stopped by the navigation guard alone",
+        );
+    }
+
+    // The other way an https image's server can ask the user for something: a 401
+    // with Basic/NTLM authentication. Unhandled, the runtime decides whether to show a
+    // credential prompt — answered, the user's name and password would go to the
+    // document's author. Refused like the client certificate above.
+    if let Ok(wv10) = webview.cast::<ICoreWebView2_10>() {
+        let basic_authentication_requested = BasicAuthenticationRequestedEventHandler::create(Box::new(|_, args| {
+            let Some(args) = args else { return Ok(()) };
+            if enforce("PreviewBasicAuthenticationGuard", unsafe { args.SetCancel(true) }) {
+                let uri = event_uri(|uri| unsafe { args.Uri(uri) });
+                log::error("PreviewBasicAuthenticationBlocked", format!("refused authentication for {uri}"));
+            }
+            Ok(())
+        }));
+        unsafe { wv10.add_BasicAuthenticationRequested(&basic_authentication_requested, &mut token)? };
+    } else {
+        log::error(
+            "ConfigureWebView2",
+            "ICoreWebView2_10 unavailable; authentication requests are left to the runtime",
+        );
+    }
+
+    let process_failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        // WebView2 drops a handler's Err without a word; a failure here would stop
+        // crash recovery silently, so it is logged instead.
+        log::if_err("PreviewProcessFailed", on_process_failed_event(&args, generation));
+        Ok(())
+    }));
+    unsafe { webview.add_ProcessFailed(&process_failed, &mut token)? };
+
+    let navigation_completed = NavigationCompletedEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        log::if_err("PreviewNavigationCompleted", on_navigation_completed(&args));
+        Ok(())
+    }));
+    unsafe { webview.add_NavigationCompleted(&navigation_completed, &mut token)? };
+
+    // Keyboard focus inside the WebView never reaches the main window's accelerator
+    // table, so forward the app's shortcuts from here.
+    let accelerator_key_pressed = AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        log::if_err("PreviewAcceleratorKeyPressed", on_accelerator_key(&args));
+        Ok(())
+    }));
+    unsafe { controller.add_AcceleratorKeyPressed(&accelerator_key_pressed, &mut token)? };
     Ok(webview)
 }
 
@@ -818,29 +833,22 @@ fn install_protections(
 /// was stopped or a newer start superseded this one meanwhile.
 fn show(controller: &ICoreWebView2Controller, webview: ICoreWebView2, generation: u32) -> Result<(), ConfigureError> {
     let app = app();
-    let (bounds, background, stopped, current) = {
+    // Stopped: only a restart gets here after a stop, and on_process_failed refuses those;
+    // should another path appear, it still never brings the preview back. Superseded: a
+    // newer start or a close is under way. Either way the caller closes this controller.
+    let (bounds, background) = {
         let p = app.preview.borrow();
-        (p.bounds, p.background, p.stopped, p.generation)
+        p.admit(generation)?;
+        (p.bounds, p.background)
     };
-    if stopped {
-        // Only a restart gets here after a stop, and on_process_failed refuses those;
-        // should another path appear, it still never brings the preview back.
-        return Err(ConfigureError::Stopped);
-    }
-    if generation != current {
-        // A newer start is under way; this controller is closed by the caller.
-        return Err(ConfigureError::Superseded);
-    }
     unsafe {
         log::if_err("ConfigureWebView2 SetBounds", controller.SetBounds(bounds));
         apply_background(controller, background);
         controller.SetIsVisible(true)?;
     }
-    let previous = {
-        let mut p = app.preview.borrow_mut();
-        p.ready = Some(webview);
-        p.controller.replace(controller.clone())
-    };
+    // Asked again: the calls above hand control to WebView2, and a stop or close that
+    // got in meanwhile must not be undone by setting `ready` on the answer from before.
+    let previous = app.preview.borrow_mut().install(controller, webview, generation)?;
     // A controller from an earlier start that nobody closed: its child window would
     // otherwise linger. (No borrow is held: Close can call back into the app.)
     if let Some(old) = previous {
@@ -1235,6 +1243,33 @@ mod tests {
         assert!(p.forget_controller().is_none());
         assert_ne!(p.generation, in_flight, "show() of the start in flight must see Superseded");
         assert!(!p.finish_script(ticket));
+    }
+
+    #[test]
+    fn a_controller_is_admitted_only_while_its_start_is_current_and_not_stopped() {
+        // `show` asks before its WebView2 calls and again when it installs (B4-3): a stop
+        // or close in between must still keep the controller out.
+        let mut p = Preview { generation: 4, ..Default::default() };
+        assert!(p.admit(4).is_ok());
+        assert!(matches!(p.admit(3), Err(ConfigureError::Superseded)));
+        p.forget_controller(); // a close (or a newer start) meanwhile
+        assert!(matches!(p.admit(4), Err(ConfigureError::Superseded)));
+        let current = p.generation;
+        assert!(p.admit(current).is_ok());
+        p.stop();
+        assert!(matches!(p.admit(current), Err(ConfigureError::Stopped)));
+    }
+
+    #[test]
+    fn only_the_first_stop_hides_and_reports() {
+        // A hostile document can make the request filter fail once per request: the
+        // banner (and the hide/close) belong to the first failure only (B4-5).
+        let mut p = Preview::default();
+        assert!(p.stop(), "the first stop must hide the preview and raise the banner");
+        assert!(p.stopped && p.ready.is_none());
+        assert!(!p.stop(), "a second stop must not raise the banner again");
+        assert!(!p.stop());
+        assert!(p.stopped, "nothing ever clears stopped");
     }
 
     #[test]
