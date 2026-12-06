@@ -42,7 +42,6 @@ use crate::line_endings;
 use crate::log;
 use crate::md_ops::{self, Edit};
 use crate::preview::{self, Preview};
-use crate::render;
 use crate::settings::{self, AppSettings, SettingsStore, Theme};
 use crate::settings_dialog;
 use crate::theme::{self, Palette, fill};
@@ -408,15 +407,8 @@ pub struct State {
     settings: SettingsStore,
     /// What the error banner shows, oldest first.
     errors: Vec<String>,
-    /// The rendered page. Shared, not cloned, with the preview call that follows each
-    /// render (which must not hold `state` borrowed): up to a few MB per keystroke.
-    /// `Rc<String>`, not `Rc<str>`: building an `Rc<str>` from the renderer's `String`
-    /// would copy it all over again.
-    html: Rc<String>,
-    /// What the preview's copy buttons copy, by index, and the token their links carry
-    /// (`render::parse_copy_link`).
-    code_blocks: Vec<String>,
-    copy_token: u64,
+    /// The preview's current page (`rendered`).
+    page: RenderedPage,
     lines: usize,
     /// The text's length in UTF-16 units (`\r` breaks included, a surrogate pair as 2):
     /// what the footer's 文字 shows, as the spec says — not a count of characters.
@@ -732,6 +724,9 @@ use recent::RecentState;
 mod disk_check;
 use disk_check::DiskCheckState;
 
+mod rendered;
+use rendered::RenderedPage;
+
 /// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
 /// leave it set — a stuck `busy` refuses every later modal command and every close.
 struct Busy<'a>(&'a Cell<bool>);
@@ -861,9 +856,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             zoom: 100,
             settings,
             errors: Vec::new(),
-            html: Rc::default(),
-            code_blocks: Vec::new(),
-            copy_token: 0,
+            page: RenderedPage::default(),
             lines: 1,
             utf16_units: 0,
             scroll_ratio: 0.0,
@@ -1669,21 +1662,12 @@ impl App {
             Err(e) => return log::error("rerender", &e),
         };
         let markdown = String::from_utf16_lossy(&text);
-        // A fresh token per render: the document cannot learn it, so it cannot forge a
-        // copy button, and a click on a page already replaced names nothing.
-        // Must be unguessable to the document (render::to_html_document): the system RNG,
-        // falling back to the keyed hash only if that fails.
-        let copy_token = win::secure_random_u64()
-            .inspect_err(|e| log::error("secure_random_u64", e))
-            .unwrap_or_else(|_| document::random_u64());
-        let rendered = render::to_html_document(&markdown, self.state.borrow().settings.current(), copy_token);
+        let page = RenderedPage::render(&markdown, self.state.borrow().settings.current());
         {
             let mut st = self.state.borrow_mut();
             st.lines = line_endings::count_lines(&text);
             st.utf16_units = text.len();
-            st.html = Rc::new(rendered.html);
-            st.code_blocks = rendered.code_blocks;
-            st.copy_token = copy_token;
+            st.page = page;
         }
         self.invalidate_footer();
         self.refresh_preview();
@@ -1692,16 +1676,13 @@ impl App {
     pub fn refresh_preview(&self) {
         // A second handle on the page, not a copy of it; the borrow ends here, before
         // WebView2 is called.
-        let html = Rc::clone(&self.state.borrow().html);
+        let html = self.state.borrow().page.html();
         preview::navigate(self, &html);
     }
 
     /// A copy button in the preview was clicked: `uri` is its link.
     pub fn copy_code_block(&self, uri: &str) {
-        let text = {
-            let st = self.state.borrow();
-            render::parse_copy_link(uri, st.copy_token).and_then(|i| st.code_blocks.get(i).cloned())
-        };
+        let text = self.state.borrow().page.code_for_copy_link(uri);
         let Some(text) = text else {
             log::error("PreviewCopyIgnored", "copy link does not name a code block of the current render");
             return;
@@ -2920,6 +2901,7 @@ mod tests {
         ("find.rs", include_str!("app/find.rs")),
         ("recent.rs", include_str!("app/recent.rs")),
         ("disk_check.rs", include_str!("app/disk_check.rs")),
+        ("rendered.rs", include_str!("app/rendered.rs")),
     ];
 
     /// A file added under `src/app/` but not to `CHILD_SOURCES` would go uncounted by the
