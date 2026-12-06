@@ -11,6 +11,11 @@ param([string[]]$Only)
 #
 # Needs: `cargo build` done, `winapp` and `py` on PATH, an unlocked desktop (the clicks
 # are real mouse input). Takes about 5 minutes.
+#
+# Never run two of these at once, nor alongside any MyMDedit you care about: every
+# payload starts by force-stopping every MyMDedit process on the machine (not just this
+# checkout's), and the output folder %TEMP%\mymdedit-security-out is fixed, so two runs
+# (e.g. from two worktrees) kill each other's app and overwrite each other's logs.
 
 $repo = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $exe = "$repo\target\debug\MyMDedit.exe"
@@ -32,26 +37,46 @@ $cases = [ordered]@{
     'unc-leak'          = @{ clicks = @('UNCFILE31', 'UNCBS32', 'MDLINK33', 'SEARCHMS34', 'MSWORD35'); tcpRequire = '192.0.2.25' }
     'copy-link'         = @{ clicks = @('COPYFORGED', 'COPYHOST', 'COPYBLANK'); stderr = @('PreviewCopyIgnored', 'PreviewNewWindowBlocked') }
 }
+# Upper bound, in seconds from launch, for a payload's links to reach the UIA tree
+# (unc-leak needs ~24 s; see Invoke-Click).
+$readyCap = 60
 # Apps a blocked link would have started.
 $launchWatch = 'SystemSettings', 'olk', 'OUTLOOK', 'HxOutlook', 'WINWORD', 'SearchApp', 'notepad', 'CalculatorApp'
 
 Add-Type -Namespace SecTest -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 '@
 
 # winapp refuses to click a window that is not in the foreground, and UIA focus does not
-# make it so. A synthetic Alt press lifts the foreground lock for SetForegroundWindow.
+# make it so. A synthetic Alt press lifts the foreground lock for SetForegroundWindow, but
+# only when another window is in front: pressed while MyMDedit already is (as it is right
+# after launch, with the editor focused), the lone Alt opens its menu bar's keyboard mode,
+# and the next mouse click only closes that mode — winapp still reports the click, but the
+# page never sees it (f1-download-data then logged no PreviewDownloadBlocked).
 function Set-AppForeground {
     $h = (Get-Process MyMDedit -ErrorAction SilentlyContinue | Select-Object -First 1).MainWindowHandle
     if (-not $h) { return }
-    [SecTest.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-    [SecTest.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    if ([SecTest.Win]::GetForegroundWindow() -ne $h) {
+        [SecTest.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+        [SecTest.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    }
     [void][SecTest.Win]::SetForegroundWindow($h)
     Start-Sleep -Milliseconds 300
 }
 
-function Invoke-Click([string]$text) {
+# The preview's links reach UIA only once Chromium hands over its accessibility tree, and
+# a page still loading can hold that back: unc-leak's https control image points at
+# TEST-NET (192.0.2.25), which never answers, so the tree showed up only when the TCP
+# connect timed out (~24 s after launch) and a fixed wait clicked into nothing. So each
+# click first waits for its link to appear, until $deadline (at least $minWaitMs).
+# Clicking still happens when the wait times out, and a link that cannot be clicked
+# still fails the payload: the wait only decides when to try, never what passes.
+function Invoke-Click([string]$text, [datetime]$deadline, [int]$minWaitMs = 1000) {
+    $waitMs = [math]::Max($minWaitMs, [int]($deadline - (Get-Date)).TotalMilliseconds)
+    $w = winapp ui wait-for $text -a MyMDedit -t $waitMs 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { Write-Host "  $text not in the UIA tree after $waitMs ms: $($w.Trim())" }
     Set-AppForeground
     winapp ui focus 300 -a MyMDedit 2>&1 | Out-Null
     winapp ui scroll-into-view $text -a MyMDedit 2>&1 | Out-Null
@@ -82,8 +107,10 @@ foreach ($name in $cases.Keys) {
     Start-Sleep -Seconds 2
 
     $listenerLog = "$dir\listener.txt"; $tcpLog = "$dir\tcp.txt"; $netlog = "$dir\netlog.json"
-    $listener = Start-Process py -ArgumentList '-I', "$tools\listener.py", $listenerLog, '90' -PassThru -WindowStyle Hidden
-    $watch = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$tools\tcpwatch.ps1", $tcpLog, '90' -PassThru -WindowStyle Hidden
+    # Observers outlive the slowest payload (up to $readyCap waiting for links, then the
+    # clicks and the close) and are stopped explicitly below.
+    $listener = Start-Process py -ArgumentList '-I', "$tools\listener.py", $listenerLog, '180' -PassThru -WindowStyle Hidden
+    $watch = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$tools\tcpwatch.ps1", $tcpLog, '180' -PassThru -WindowStyle Hidden
     $before = Get-Process | Select-Object -ExpandProperty Id
     $started = Get-Date
     Start-Sleep -Seconds 2
@@ -97,10 +124,13 @@ foreach ($name in $cases.Keys) {
         -RedirectStandardError "$dir\stderr.txt" -RedirectStandardOutput "$dir\stdout.txt"
     $env:APPDATA, $env:LOCALAPPDATA = $saved
     Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+    $readyBy = (Get-Date).AddSeconds($readyCap)
+    # Time for what opening alone loads (or leaks) before anything is clicked.
     Start-Sleep -Seconds 8
 
-    foreach ($t in @($c.clicks)) { if ($t -and -not (Invoke-Click $t)) { $fail.Add("could not click $t") } }
-    foreach ($t in @($c.optional)) { if ($t) { [void](Invoke-Click $t) } }
+    foreach ($t in @($c.clicks)) { if ($t -and -not (Invoke-Click $t $readyBy)) { $fail.Add("could not click $t") } }
+    # Optional links may legitimately be absent, so they get a short wait of their own.
+    foreach ($t in @($c.optional)) { if ($t) { [void](Invoke-Click $t (Get-Date) 5000) } }
     Start-Sleep -Seconds 4
 
     $launched = Get-Process | Where-Object { $_.Id -notin $before -and $_.ProcessName -in $launchWatch }
