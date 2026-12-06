@@ -1337,7 +1337,8 @@ impl App {
         let hdc = unsafe { GetDC(Some(ui.hwnd)) };
         if hdc.is_invalid() {
             // Unmeasured, the banner gets its minimum height: some of the text may be cut.
-            log::error("GetDC", "no DC to measure the error banner");
+            // Measured on every layout, so a failure would otherwise repeat in the log.
+            win::error_once("GetDC", "error banner measure", "no DC to measure with");
         } else {
             let font = win::select_font(hdc, ui.fonts.ui, "error banner measure");
             let flags = DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT;

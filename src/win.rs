@@ -386,30 +386,47 @@ impl Drop for SelectedFont {
 /// text drawn meanwhile still appears, in the wrong face rather than not at all:
 /// - for a null `font` (one that could not be created — `checked` logged that once),
 ///   silently: a paint runs again and again, and would log the same thing every time;
-/// - for a selection that failed, logged as `what`.
+/// - for a selection that failed, logged as `what` (`error_once`).
 pub fn select_font(hdc: HDC, font: HFONT, what: &str) -> Option<SelectedFont> {
     if font.is_invalid() {
         return None;
     }
     let old = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
     if old.is_invalid() {
-        crate::log::error("SelectObject", format!("{what}: font not selected; the DC's own font is used"));
+        error_once("SelectObject", what, "font not selected; the DC's own font is used");
         return None;
     }
     Some(SelectedFont { hdc, old })
 }
 
-/// `DrawTextW`, its failure (0) logged as `what`. The height drawn (or measured, with
-/// `DT_CALCRECT`); 0 on failure.
+/// `DrawTextW`, its failure (0) logged as `what` (`error_once`). The height drawn (or
+/// measured, with `DT_CALCRECT`); 0 on failure.
 pub fn draw_text(hdc: HDC, text: &mut [u16], rc: &mut RECT, format: DRAW_TEXT_FORMAT, what: &str) -> i32 {
     if text.is_empty() {
         return 0;
     }
     let height = unsafe { DrawTextW(hdc, text, rc, format) };
     if height == 0 {
-        crate::log::error("DrawTextW", format!("{what}: not drawn"));
+        error_once("DrawTextW", what, "not drawn");
     }
     height
+}
+
+/// Records the failure of a call made on every paint or layout — `context` the call,
+/// `what` the place it was made for — the first time for that place only. A failure there
+/// tends to repeat on every paint after, and each record is a write to error.log on the UI
+/// thread; once says all there is to say.
+pub fn error_once(context: &str, what: &str, message: impl std::fmt::Display) {
+    if first_report(context, what) {
+        crate::log::error(context, format!("{what}: {message} (recorded once; repeats are not)"));
+    }
+}
+
+/// Whether `context` at `what` has not been recorded before (on this thread: painting is
+/// on the UI thread); from now on it has.
+fn first_report(context: &str, what: &str) -> bool {
+    thread_local!(static REPORTED: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default());
+    REPORTED.with_borrow_mut(|reported| reported.insert((context.to_owned(), what.to_owned())))
 }
 
 /// A created font, or the failure logged (a null HFONT makes the control fall back to
@@ -769,6 +786,18 @@ mod tests {
         // No DC to select into: a failure, not a guard that would "restore" nothing.
         assert!(super::select_font(HDC::default(), font.handle(), "test").is_none());
         assert!(unsafe { DeleteDC(hdc) }.as_bool());
+    }
+
+    /// A drawing failure runs again on every paint; it is recorded the first time for
+    /// each place (context and `what`), not on every paint after (each record is a write
+    /// to error.log on the UI thread).
+    #[test]
+    fn a_drawing_failure_is_recorded_once_per_place() {
+        assert!(super::first_report("DrawTextW", "footer"));
+        assert!(!super::first_report("DrawTextW", "footer"));
+        assert!(super::first_report("DrawTextW", "error banner"), "another place is news");
+        assert!(super::first_report("SelectObject", "footer"), "another failure is news");
+        assert!(!super::first_report("SelectObject", "footer"));
     }
 
     /// DrawTextW's 0 is its failure; it comes back as 0, recorded, never as a height.
