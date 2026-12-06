@@ -961,6 +961,19 @@ fn file_error_message(message: &str, e: &ReadError) -> String {
     format!("{message} ({e})")
 }
 
+/// The 見出しへ移動 menu's items for `entries`: (flags, id, menu text). A heading's id is
+/// its index + 1 (TrackPopupMenu returns 0 for "none chosen"); its label, plain text from
+/// `md_ops`, becomes menu text here, once (`win::menu_text`).
+fn outline_items(entries: &[md_ops::OutlineEntry]) -> Vec<(MENU_ITEM_FLAGS, usize, String)> {
+    entries
+        .iter()
+        .map(|e| match e.heading {
+            Some(i) => (MF_STRING, i + 1, win::menu_text(&e.label)),
+            None => (MF_STRING | MF_GRAYED, 0, win::menu_text(&e.label)),
+        })
+        .collect()
+}
+
 /// What had just happened to a file whose stamp could not be taken.
 #[derive(Clone, Copy)]
 enum Untracked {
@@ -2306,12 +2319,10 @@ impl App {
         let Ok(text) = editor.text().inspect_err(|e| log::error("show_outline", e)) else { return };
         let headings = md_ops::headings(&text);
         let entries = md_ops::outline_entries(&headings, md_ops::OUTLINE_MENU_MAX);
-        // A heading's menu id is its index + 1: TrackPopupMenu returns 0 for "none chosen".
-        let items = entries.iter().map(|e| match e.heading {
-            Some(i) => (MF_STRING, i + 1, e.label.as_str()),
-            None => (MF_STRING | MF_GRAYED, 0, e.label.as_str()),
-        });
-        let Some(menu) = self.popup_menu(items) else { return };
+        let items = outline_items(&entries);
+        let Some(menu) = self.popup_menu(items.iter().map(|(flags, id, label)| (*flags, *id, label.as_str()))) else {
+            return;
+        };
         let cmd = unsafe {
             let mut origin = POINT::default();
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(editor.hwnd(), &mut origin);
@@ -3013,6 +3024,19 @@ mod tests {
         let tail = r"の更新日時とサイズを記録できませんでした: C:\d\a.md  次に開くか保存するまで、別のアプリによる変更を検知できません。";
         assert_eq!(untracked_message(Untracked::Saved, path), format!("保存しましたが、保存したファイル{tail}"));
         assert_eq!(untracked_message(Untracked::Read, path), format!("読み込みましたが、読み込んだファイル{tail}"));
+    }
+
+    /// A heading reaches the 見出しへ移動 menu escaped exactly once: `Q&A` shows as `Q&A`
+    /// (menu text `Q&&A`), not as `QA` (never escaped) or `Q&&A` (escaped twice).
+    #[test]
+    fn outline_labels_are_escaped_once() {
+        let text: Vec<u16> = "# Q&A\r## a\tb".encode_utf16().collect();
+        let headings = crate::md_ops::headings(&text);
+        let entries = crate::md_ops::outline_entries(&headings, crate::md_ops::OUTLINE_MENU_MAX);
+        let items = super::outline_items(&entries);
+        let labels: Vec<(usize, &str)> = items.iter().map(|(_, id, label)| (*id, label.as_str())).collect();
+        // A heading's id is its index + 1 (0 is TrackPopupMenu's "none chosen").
+        assert_eq!(labels, [(1, "Q&&A"), (2, "\u{3000}a b")]);
     }
 
     #[test]

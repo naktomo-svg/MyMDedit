@@ -23,7 +23,7 @@ use crate::dialogs;
 use crate::document;
 use crate::log;
 use crate::settings;
-use crate::win::{WM_APP_FOLDER_PROBED, wide};
+use crate::win::{WM_APP_FOLDER_PROBED, menu_text, wide};
 
 /// A probe's result: the folder it listed, and whether that worked.
 type ProbeResult = (String, Result<(), ProbeFailure>);
@@ -43,6 +43,18 @@ fn probe_folder(folder: &Path) -> Result<(), ProbeFailure> {
     std::fs::read_dir(folder)
         .and_then(|mut it| it.next().transpose().map(|_| ()))
         .map_err(|error| ProbeFailure { gone: document::is_gone(&error, folder), error })
+}
+
+/// A recent folder's menu item text: its name, then the full path in the right-hand
+/// column (Win32 menus have no per-item tooltip); the full path alone when there is no
+/// name (a drive's root). Both are the user's text, made menu text by `win::menu_text`;
+/// only the tab between them is meant as one.
+fn recent_label(folder: &str) -> String {
+    let name = Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
+    match name {
+        Some(n) => format!("{}\t{}", menu_text(&n), menu_text(folder)),
+        None => menu_text(folder),
+    }
 }
 
 /// The probe worker's body: `probe` the folder, send the result through `tx`, then ring
@@ -151,15 +163,7 @@ impl App {
             });
             // The cap keeps every id inside its reserved range, whatever the list holds.
             for (i, folder) in folders.iter().take(settings::limits::RECENT_FOLDER_COUNT).enumerate() {
-                let name =
-                    Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
-                // Win32 menus have no per-item tooltip; the full path goes in the
-                // right-hand column instead.
-                let label = match name {
-                    Some(n) => format!("{}\t{}", n.replace('&', "&&"), folder.replace('&', "&&")),
-                    None => folder.replace('&', "&&"),
-                };
-                let mut t = wide(&label);
+                let mut t = wide(&recent_label(folder));
                 insert(&MENUITEMINFOW {
                     cbSize: size_of::<MENUITEMINFOW>() as u32,
                     fMask: MIIM_FTYPE | MIIM_ID | MIIM_STRING,
@@ -321,6 +325,13 @@ mod tests {
         assert_eq!(folder, "C:\\notes");
         assert!(result.is_ok());
         assert!(rang.get());
+    }
+
+    #[test]
+    fn a_recent_folder_label_shows_its_name_and_path_as_written() {
+        assert_eq!(recent_label(r"C:\Q&A\notes"), "notes\tC:\\Q&&A\\notes");
+        assert_eq!(recent_label(r"C:\R&D"), "R&&D\tC:\\R&&D");
+        assert_eq!(recent_label(r"C:\"), r"C:\");
     }
 
     #[test]

@@ -350,6 +350,23 @@ impl Drop for OwnedFont {
     }
 }
 
+/// `text`, written by the user (a heading, a folder), as menu item text that shows it as
+/// written: `&` doubled (a single one marks the next character as the mnemonic) and every
+/// control character a space (a tab starts the right-hand column). The one place this is
+/// done, applied once where the menu is built; the app's own labels, whose tabs are
+/// meant, do not go through it.
+pub fn menu_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&&"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// A font selected into a DC by [`select_font`]; dropping it puts the DC's previous font
 /// back. Drop it before the DC is released (`EndPaint`, `ReleaseDC`).
 pub struct SelectedFont {
@@ -763,6 +780,16 @@ mod tests {
         let mut rc = RECT { left: 0, top: 0, right: 100, bottom: 100 };
         let flags = windows::Win32::Graphics::Gdi::DT_CALCRECT;
         assert_eq!(super::draw_text(HDC::default(), &mut text, &mut rc, flags, "test"), 0);
+    }
+
+    /// User text in a menu reads as written: `&` is doubled (else a mnemonic), a tab or
+    /// any other control character becomes a space (a tab starts the shortcut column).
+    #[test]
+    fn menu_text_escapes_ampersands_and_control_characters() {
+        assert_eq!(super::menu_text("Q&A"), "Q&&A");
+        assert_eq!(super::menu_text("a&&b"), "a&&&&b", "each & as written, once");
+        assert_eq!(super::menu_text("x\ty\rz\u{7}"), "x y z ");
+        assert_eq!(super::menu_text("見出し"), "見出し");
     }
 
     #[test]
