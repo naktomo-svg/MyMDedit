@@ -151,6 +151,15 @@ impl Preview {
         self.pending_self
     }
 
+    /// Stops the preview for good (`stop_preview`). Whether this is the first stop: only
+    /// that one hides the preview and tells the user — a hostile document can make a
+    /// protection fail once per request, and each would otherwise raise the banner again
+    /// (after the user dismissed it, too) and post another close.
+    fn stop(&mut self) -> bool {
+        self.ready = None;
+        !std::mem::replace(&mut self.stopped, true)
+    }
+
     /// A navigation we counted will never reach the guard (NavigateToString failed).
     /// Never below zero: a reset in between may already have dropped the count.
     fn take_back_permission(&mut self) {
@@ -368,12 +377,15 @@ const STOPPED: &str = "プレビューの安全確認に失敗したため、プ
 /// loaded, and the preview is hidden so whatever got through cannot be seen or used.
 /// Should even hiding fail, the controller is closed, taking the content with it —
 /// from the main window's message, as this runs inside a WebView2 handler.
+/// Only the first call acts; later ones are logged (`Preview::stop`).
 fn stop_preview(context: &str, e: &windows::core::Error) {
     let app = app();
     let controller = {
         let mut p = app.preview.borrow_mut();
-        p.ready = None;
-        p.stopped = true;
+        if !p.stop() {
+            log::error(context, format!("preview already stopped: {e}"));
+            return;
+        }
         p.controller.clone()
     };
     if let Some(c) = controller
@@ -1211,6 +1223,18 @@ mod tests {
         assert!(p.forget_controller().is_none());
         assert_ne!(p.generation, in_flight, "show() of the start in flight must see Superseded");
         assert!(!p.finish_script(ticket));
+    }
+
+    #[test]
+    fn only_the_first_stop_hides_and_reports() {
+        // A hostile document can make the request filter fail once per request: the
+        // banner (and the hide/close) belong to the first failure only (B4-5).
+        let mut p = Preview::default();
+        assert!(p.stop(), "the first stop must hide the preview and raise the banner");
+        assert!(p.stopped && p.ready.is_none());
+        assert!(!p.stop(), "a second stop must not raise the banner again");
+        assert!(!p.stop());
+        assert!(p.stopped, "nothing ever clears stopped");
     }
 
     #[test]
