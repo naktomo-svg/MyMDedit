@@ -37,29 +37,42 @@ fuzz_target!(|data: &[u8]| {
         );
         assert_eq!(search::next(&m, from), m.iter().copied().find(|&i| i >= from).or(m.first().copied()));
         assert_eq!(search::previous(&m, from), m.iter().rev().copied().find(|&i| i < from).or(m.last().copied()));
-        if let Some((start, end, new)) = search::replace_all(&text, &m, query.len(), &replacement) {
-            assert!(start <= end && end <= text.len());
-            let mut expected = Vec::new();
-            let mut cursor = 0;
-            for &i in &m {
-                expected.extend_from_slice(&text[cursor..i]);
-                expected.extend_from_slice(&replacement);
-                cursor = i + query.len();
-            }
-            expected.extend_from_slice(&text[cursor..]);
-            assert_eq!([&text[..start], &new[..], &text[end..]].concat(), expected);
-        } else {
-            assert!(m.is_empty());
-        }
+        check_replace_all(&text, &m, query.len(), &replacement);
+        assert!(m.is_empty() || search::replace_all(&text, &m, query.len(), &replacement).is_some());
     }
     // Any other match list (stale, out of order, overlapping, past the end, for another
-    // query length): never a panic, and accepted only when find_all could have made it.
-    let list = [sel_start, from];
-    for (matches, query_len) in [(&list[..], sel_len), (&list[..1], sel_len), (&list[..], query.len())] {
-        let accepted = search::replace_all(&text, matches, query_len, &replacement).is_some();
-        assert_eq!(accepted, replace_all_accepts(n, matches, query_len), "{matches:?} x {query_len}");
+    // query length): never a panic, accepted only when find_all could have made it, and
+    // then replaced like any list. A header value at the very top of its range stands for
+    // one at the top of `usize`, where an unchecked `m + query_len` overflows.
+    let huge = |i: usize, small: usize| match at(i) {
+        raw @ 0xFFF0.. => usize::MAX - (raw - 0xFFF0),
+        _ => small,
+    };
+    let list = [huge(2, sel_start), huge(0, from)];
+    let wild_len = huge(4, sel_len);
+    for (matches, query_len) in [(&list[..], wild_len), (&list[..1], wild_len), (&list[..], query.len())] {
+        check_replace_all(&text, matches, query_len, &replacement);
     }
 });
+
+/// `replace_all`'s answer for `matches`: `None` exactly when they are not a list
+/// `find_all` could return, and otherwise one edit giving the text a match-by-match
+/// replacement gives.
+fn check_replace_all(text: &[u16], matches: &[usize], query_len: usize, replacement: &[u16]) {
+    let got = search::replace_all(text, matches, query_len, replacement);
+    assert_eq!(got.is_some(), replace_all_accepts(text.len(), matches, query_len), "{matches:?} x {query_len}");
+    let Some((start, end, new)) = got else { return };
+    assert!(start <= end && end <= text.len());
+    let mut expected = Vec::new();
+    let mut cursor = 0;
+    for &i in matches {
+        expected.extend_from_slice(&text[cursor..i]);
+        expected.extend_from_slice(replacement);
+        cursor = i + query_len;
+    }
+    expected.extend_from_slice(&text[cursor..]);
+    assert_eq!([&text[..start], &new[..], &text[end..]].concat(), expected, "{matches:?} x {query_len}");
+}
 
 /// Whether `matches` of `query_len` units could be a list `find_all` returned for a text
 /// of `n` units: non-empty, ascending without overlap, inside the text.
@@ -68,8 +81,9 @@ fn replace_all_accepts(n: usize, matches: &[usize], query_len: usize) -> bool {
     query_len > 0
         && !matches.is_empty()
         && matches.iter().all(|&m| {
-            let ok = m >= cursor && m + query_len <= n;
-            cursor = m + query_len;
+            let end = m.checked_add(query_len);
+            let ok = m >= cursor && end.is_some_and(|end| end <= n);
+            cursor = end.unwrap_or(usize::MAX);
             ok
         })
 }
