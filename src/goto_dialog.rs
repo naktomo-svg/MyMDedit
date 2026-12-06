@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 use crate::log;
-use crate::theme::{Palette, fill, set_control_theme};
+use crate::theme::{Palette, erase_background, set_control_theme};
 use crate::win::{
     DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, dialog_window_size, message_font,
     scale, send, window_text,
@@ -295,11 +295,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ERASEBKGND => {
-            let mut rc = RECT::default();
-            unsafe {
-                crate::log::if_err("GetClientRect", GetClientRect(hwnd, &mut rc));
-            }
-            fill(HDC(wparam.0 as *mut _), &rc, p.window_bg);
+            erase_background(hwnd, HDC(wparam.0 as *mut _), p.window_bg, "GotoDialog background");
             LRESULT(1)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {

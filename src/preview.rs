@@ -1169,12 +1169,18 @@ fn apply_background(controller: &ICoreWebView2Controller, color: COREWEBVIEW2_CO
     }
 }
 
+/// Called on every WM_MOVE / WM_MOVING (each step of a drag), so a failure is recorded
+/// once (`win::error_once`), not on every step.
 pub fn notify_moved(app: &App) {
     let controller = app.preview.borrow().controller.clone();
     if let Some(c) = controller {
-        unsafe {
-            log::if_err("Preview NotifyParentWindowPositionChanged", c.NotifyParentWindowPositionChanged());
-        }
+        record_moved(unsafe { c.NotifyParentWindowPositionChanged() });
+    }
+}
+
+fn record_moved(result: windows::core::Result<()>) {
+    if let Err(e) = result {
+        crate::win::error_once("Preview NotifyParentWindowPositionChanged", "preview position", e);
     }
 }
 
@@ -1192,6 +1198,14 @@ pub fn close(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Told on every WM_MOVE / WM_MOVING (each step of a drag): a failure is recorded once,
+    /// not on every step.
+    #[test]
+    fn a_failed_move_notification_is_recorded_once() {
+        record_moved(Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "test")));
+        assert!(crate::win::reported_once("Preview NotifyParentWindowPositionChanged", "preview position"));
+    }
 
     #[test]
     fn blocks_remote_and_file_schemes_only() {
