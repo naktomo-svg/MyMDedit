@@ -18,9 +18,9 @@ use windows::Win32::UI::Controls::RichEdit::{
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SCROLLCARET, EM_SETRECT, EM_SETSEL, EM_UNDO};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GetClientRect, GetScrollInfo, HMENU,
-    SB_VERT, SCROLLINFO, SIF_ALL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPY, WM_CUT, WM_PASTE, WS_CHILD, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWL_STYLE, GetClientRect,
+    GetScrollInfo, GetWindowLongPtrW, HMENU, SB_VERT, SCROLLINFO, SIF_ALL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPY,
+    WM_CUT, WM_PASTE, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HRESULT, PCSTR, w};
 
@@ -347,14 +347,27 @@ impl Editor {
         // nPos rather than EM_GETSCROLLPOS: the latter is limited to 16 bits, so on a long
         // document the preview stopped following past ~65535 pixels.
         match unsafe { GetScrollInfo(self.0, SB_VERT, &mut si) } {
-            Ok(()) => Some(ratio_of(&si)),
+            Ok(()) => {
+                // Read after the scroll info, so a bar hidden in between is seen as hidden.
+                let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(self.0, GWL_STYLE) } as u32);
+                Some(ratio_of(&si, style))
+            }
             Err(e) => ratio_without_scroll_info(e),
         }
     }
 }
 
-/// `si`'s position as 0 (top) ..= 1 (bottom); 0 when there is nothing to scroll.
-fn ratio_of(si: &SCROLLINFO) -> f64 {
+/// `si`'s position as 0 (top) ..= 1 (bottom) for an editor of window style `style`; 0 when
+/// there is nothing to scroll.
+///
+/// The scroll bar hidden (`WS_VSCROLL` off) means the text fits, which is the top. Its
+/// numbers are not used then: when text that had scrolled is replaced by text that fits,
+/// RichEdit hides the bar but `GetScrollInfo` still succeeds with the old range and
+/// position — anywhere up to the bottom — until the text overflows again.
+fn ratio_of(si: &SCROLLINFO, style: WINDOW_STYLE) -> f64 {
+    if !style.contains(WS_VSCROLL) {
+        return 0.0;
+    }
     let scrollable = si.nMax - si.nMin + 1 - si.nPage as i32;
     if scrollable <= 0 { 0.0 } else { ((si.nPos - si.nMin) as f64 / scrollable as f64).clamp(0.0, 1.0) }
 }
@@ -414,21 +427,84 @@ mod tests {
         assert!(crate::win::reported_once("GetScrollInfo", "editor scroll ratio"));
     }
 
+    fn scroll_info(min: i32, max: i32, page: u32, pos: i32) -> windows::Win32::UI::WindowsAndMessaging::SCROLLINFO {
+        windows::Win32::UI::WindowsAndMessaging::SCROLLINFO {
+            nMin: min,
+            nMax: max,
+            nPage: page,
+            nPos: pos,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn the_ratio_is_the_position_over_what_can_scroll() {
-        use windows::Win32::UI::WindowsAndMessaging::SCROLLINFO;
-        let si =
-            |min, max, page, pos| SCROLLINFO { nMin: min, nMax: max, nPage: page, nPos: pos, ..Default::default() };
+        use windows::Win32::UI::WindowsAndMessaging::WS_VSCROLL;
+        let ratio = |min, max, page, pos| super::ratio_of(&scroll_info(min, max, page, pos), WS_VSCROLL);
         // 0..=999 with a 200 page scrolls 800.
-        assert_eq!(super::ratio_of(&si(0, 999, 200, 0)), 0.0);
-        assert_eq!(super::ratio_of(&si(0, 999, 200, 400)), 0.5);
-        assert_eq!(super::ratio_of(&si(0, 999, 200, 800)), 1.0);
-        assert_eq!(super::ratio_of(&si(100, 1099, 200, 500)), 0.5);
+        assert_eq!(ratio(0, 999, 200, 0), 0.0);
+        assert_eq!(ratio(0, 999, 200, 400), 0.5);
+        assert_eq!(ratio(0, 999, 200, 800), 1.0);
+        assert_eq!(ratio(100, 1099, 200, 500), 0.5);
         // Out of range positions are clamped; nothing to scroll is the top.
-        assert_eq!(super::ratio_of(&si(0, 999, 200, 900)), 1.0);
-        assert_eq!(super::ratio_of(&si(0, 999, 200, -5)), 0.0);
-        assert_eq!(super::ratio_of(&si(0, 99, 200, 0)), 0.0);
-        assert_eq!(super::ratio_of(&si(0, 0, 0, 0)), 0.0);
+        assert_eq!(ratio(0, 999, 200, 900), 1.0);
+        assert_eq!(ratio(0, 999, 200, -5), 0.0);
+        assert_eq!(ratio(0, 99, 200, 0), 0.0);
+        assert_eq!(ratio(0, 0, 0, 0), 0.0);
+    }
+
+    /// A long document scrolled down and then replaced with a short one: RichEdit takes
+    /// `WS_VSCROLL` off, yet `GetScrollInfo` still succeeds with the old range and position
+    /// (observed: max 8421, page 200, pos 8222 — the bottom — after select-all and typing
+    /// at the top). The text fits, so it is at the top, whatever the stale numbers say.
+    #[test]
+    fn a_hidden_scroll_bar_is_the_top_whatever_it_still_reports() {
+        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
+        assert_eq!(super::ratio_of(&scroll_info(0, 8421, 200, 8222), WS_CHILD | WS_VISIBLE), 0.0);
+        assert_eq!(super::ratio_of(&scroll_info(0, 2961, 200, 1470), WINDOW_STYLE(0)), 0.0);
+    }
+
+    /// The same with a real RichEdit (in a hidden window): scrolled down, then all of it
+    /// replaced by a line that fits, as select-all and typing would.
+    #[test]
+    fn a_long_text_replaced_by_one_that_fits_is_back_at_the_top() {
+        use windows::Win32::UI::Controls::EM_LINESCROLL;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MoveWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let editor = super::Editor::create(parent, 300).unwrap();
+        unsafe { MoveWindow(editor.hwnd(), 0, 0, 400, 200, false) }.unwrap();
+        assert_eq!(editor.scroll_ratio(), Some(0.0));
+
+        let flag = std::cell::Cell::new(false);
+        let long: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        editor.set_text(&super::OwnChange::begin(&flag), &long).unwrap();
+        crate::win::send(editor.hwnd(), EM_LINESCROLL, 0, 80);
+        assert!(editor.scroll_ratio().is_some_and(|r| r > 0.0));
+
+        editor.select_all();
+        editor.replace_selection(&w("short"));
+        assert_eq!(editor.scroll_ratio(), Some(0.0));
+
+        unsafe { DestroyWindow(editor.hwnd()) }.unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
     }
 
     #[test]
