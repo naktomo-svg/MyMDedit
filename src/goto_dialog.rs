@@ -321,7 +321,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         },
         WM_NCDESTROY => unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            // Recorded: a pointer left behind is read by any message that comes after.
+            log::if_err("WM_NCDESTROY set_user_data", crate::win::set_user_data(hwnd, 0));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

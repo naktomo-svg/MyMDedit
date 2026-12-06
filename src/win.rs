@@ -67,7 +67,7 @@ impl<T> WindowData<T> {
 /// Sets the window's `GWLP_USERDATA`. SetWindowLongPtrW answers the previous value, so
 /// its 0 is also what a window that held 0 answers; only the last error, cleared first,
 /// tells a failure.
-fn set_user_data(hwnd: HWND, value: isize) -> windows::core::Result<()> {
+pub fn set_user_data(hwnd: HWND, value: isize) -> windows::core::Result<()> {
     unsafe {
         SetLastError(WIN32_ERROR(0));
         if SetWindowLongPtrW(hwnd, GWLP_USERDATA, value) == 0 {
