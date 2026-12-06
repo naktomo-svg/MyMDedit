@@ -348,13 +348,27 @@ impl Editor {
         // document the preview stopped following past ~65535 pixels.
         match unsafe { GetScrollInfo(self.0, SB_VERT, &mut si) } {
             Ok(()) => {
-                // Read after the scroll info, so a bar hidden in between is seen as hidden.
-                let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(self.0, GWL_STYLE) } as u32);
+                // Whether the bar is shown decides whether `si` means anything (`ratio_of`).
+                let raw = unsafe { GetWindowLongPtrW(self.0, GWL_STYLE) };
+                let Some(style) = editor_style(raw) else {
+                    // Read before anything else can overwrite the thread's last error.
+                    let e = windows::core::Error::from_thread();
+                    crate::win::error_once("GetWindowLongPtrW", "editor scroll ratio", e);
+                    return None;
+                };
                 Some(ratio_of(&si, style))
             }
             Err(e) => ratio_without_scroll_info(e),
         }
     }
+}
+
+/// The editor's window style from `GetWindowLongPtrW(GWL_STYLE)`'s answer `raw`, or `None`
+/// when that call failed. Failure answers 0, which would read as "no `WS_VSCROLL`" — the
+/// top — so it is told apart by `WS_CHILD`, which the editor always has.
+fn editor_style(raw: isize) -> Option<WINDOW_STYLE> {
+    let style = WINDOW_STYLE(raw as u32);
+    style.contains(WS_CHILD).then_some(style)
 }
 
 /// `si`'s position as 0 (top) ..= 1 (bottom) for an editor of window style `style`; 0 when
@@ -464,13 +478,39 @@ mod tests {
         assert_eq!(super::ratio_of(&scroll_info(0, 2961, 200, 1470), WINDOW_STYLE(0)), 0.0);
     }
 
+    /// `GetWindowLongPtrW` answers 0 when it fails, which must not read as "no scroll bar"
+    /// (the top): the editor always has `WS_CHILD`, so a style without it is a failure.
+    #[test]
+    fn a_style_that_could_not_be_read_is_not_a_hidden_scroll_bar() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_VISIBLE, WS_VSCROLL};
+        assert_eq!(super::editor_style(0), None);
+        assert_eq!(super::editor_style((WS_VISIBLE | WS_VSCROLL).0 as isize), None);
+        assert_eq!(super::editor_style((WS_CHILD | WS_VISIBLE).0 as isize), Some(WS_CHILD | WS_VISIBLE));
+        let shown = WS_CHILD | WS_VISIBLE | WS_VSCROLL;
+        assert_eq!(super::editor_style(shown.0 as isize), Some(shown));
+    }
+
+    /// Destroys the window (and its children) when dropped, so a failed assertion still
+    /// cleans up.
+    struct DestroyOnDrop(windows::Win32::Foundation::HWND);
+
+    impl Drop for DestroyOnDrop {
+        fn drop(&mut self) {
+            let destroyed = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            // A second panic while unwinding would abort the test run.
+            if !std::thread::panicking() {
+                destroyed.unwrap();
+            }
+        }
+    }
+
     /// The same with a real RichEdit (in a hidden window): scrolled down, then all of it
     /// replaced by a line that fits, as select-all and typing would.
     #[test]
     fn a_long_text_replaced_by_one_that_fits_is_back_at_the_top() {
         use windows::Win32::UI::Controls::EM_LINESCROLL;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, MoveWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+            CreateWindowExW, MoveWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
         };
         let parent = unsafe {
             CreateWindowExW(
@@ -489,7 +529,9 @@ mod tests {
             )
         }
         .unwrap();
-        let editor = super::Editor::create(parent, 300).unwrap();
+        // Destroying the parent destroys the editor with it.
+        let parent = DestroyOnDrop(parent);
+        let editor = super::Editor::create(parent.0, 300).unwrap();
         unsafe { MoveWindow(editor.hwnd(), 0, 0, 400, 200, false) }.unwrap();
         assert_eq!(editor.scroll_ratio(), Some(0.0));
 
@@ -502,9 +544,6 @@ mod tests {
         editor.select_all();
         editor.replace_selection(&w("short"));
         assert_eq!(editor.scroll_ratio(), Some(0.0));
-
-        unsafe { DestroyWindow(editor.hwnd()) }.unwrap();
-        unsafe { DestroyWindow(parent) }.unwrap();
     }
 
     #[test]
