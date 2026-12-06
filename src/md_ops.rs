@@ -203,18 +203,26 @@ fn lines_in(text: &[u16], block_start: usize, block_end: usize) -> impl Iterator
 const INDENT: usize = 4;
 
 /// Tab / Shift+Tab on list items: indents every line the selection touches by
-/// [`INDENT`] spaces, or removes up to that many. `None` when any of those lines is not a
-/// list item, so the key keeps its ordinary meaning there. A caret moves with its text;
-/// a selection becomes the whole lines afterwards.
+/// [`INDENT`] spaces, or removes up to that many. Blank lines inside a multi-line
+/// selection are left alone, as [`toggle_task`] leaves them. `None` when any other line is
+/// not a list item, or no line is, so the key keeps its ordinary meaning there. A caret
+/// moves with its text; a selection becomes the whole lines afterwards.
 pub fn indent_lines(text: &[u16], start: usize, len: usize, outdent: bool) -> Option<Edit> {
     let (block_start, block_end) = line_block(text, start, len, false);
     let mut out = Vec::new();
     let mut caret = start;
+    let mut any_item = false;
     for (line_index, (i, line_end)) in lines_in(text, block_start, block_end).enumerate() {
-        let marker = list_marker(&text[i..line_end])?;
         if line_index > 0 {
             out.push(b'\r' as u16);
         }
+        let line = &text[i..line_end];
+        if len > 0 && is_blank(line) {
+            out.extend_from_slice(line);
+            continue;
+        }
+        let marker = list_marker(line)?;
+        any_item = true;
         let new_line_start = block_start + out.len();
         if outdent {
             let removed = marker.indent.min(INDENT);
@@ -230,22 +238,51 @@ pub fn indent_lines(text: &[u16], start: usize, len: usize, outdent: bool) -> Op
             }
         }
     }
+    if !any_item {
+        return None;
+    }
     let (sel_start, sel_len) = if len == 0 { (caret, 0) } else { (block_start, out.len()) };
     Some(Edit { start: block_start, end: block_end, text: out, sel_start, sel_len })
 }
 
-/// Replaces an existing heading marker (`#`..`######` + space) on the caret's line with
-/// one of `level`, rather than stacking markers.
+/// Puts a heading marker of `level` on the caret's line. A marker the outline reads as a
+/// heading ([`atx_heading_level`], after up to three spaces) is replaced together with the
+/// space or tab after it, keeping the indentation, rather than stacked under the new one.
 pub fn set_heading(text: &[u16], start: usize, level: usize) -> Edit {
     let line_start = find_line_start(text, start);
     let line_end = find_line_end(text, line_start);
     let line = &text[line_start..line_end];
 
-    let hashes = line.iter().take(6).take_while(|&&c| c == b'#' as u16).count();
-    let existing = if hashes > 0 && line.get(hashes) == Some(&(b' ' as u16)) { hashes + 1 } else { 0 };
+    let existing = block_indent(line).and_then(|indent| Some((indent, atx_heading_level(&line[indent..])?)));
+    let (from, existing_len) = match existing {
+        // The separator, when the line goes on past the #s.
+        Some((indent, hashes)) => (line_start + indent, hashes + usize::from(line.len() > indent + hashes)),
+        None => (line_start, 0),
+    };
     let marker = w(&format!("{} ", "#".repeat(level)));
-    let caret = line_start + marker.len();
-    Edit { start: line_start, end: line_start + existing, text: marker, sel_start: caret, sel_len: 0 }
+    let caret = from + marker.len();
+    Edit { start: from, end: from + existing_len, text: marker, sel_start: caret, sel_len: 0 }
+}
+
+/// The spaces in front of `line`'s first character when there are at most three; `None`
+/// at four or more, where CommonMark reads the line as indented code.
+fn block_indent(line: &[u16]) -> Option<usize> {
+    let spaces = line.iter().take(4).take_while(|&&c| c == b' ' as u16).count();
+    (spaces < 4).then_some(spaces)
+}
+
+/// The level of the ATX heading `rest` (a line from its first non-space) starts: 1 to 6
+/// `#`s, then a space, a tab or the end of the line. The one place a heading marker is
+/// read: the heading buttons and the outline both go through it.
+fn atx_heading_level(rest: &[u16]) -> Option<usize> {
+    let level = rest.iter().take(7).take_while(|&&c| c == b'#' as u16).count();
+    ((1..=6).contains(&level) && rest.get(level).is_none_or(|&c| is_space_or_tab(c))).then_some(level)
+}
+
+/// Whether `line` is blank as CommonMark reads it: nothing but spaces and tabs. A blank
+/// line does not end a list, so the list commands leave it alone inside a selection.
+fn is_blank(line: &[u16]) -> bool {
+    line.iter().all(|&c| is_space_or_tab(c))
 }
 
 /// The line breaks to put before/after an inserted block so it stands on its own line
@@ -445,7 +482,7 @@ pub fn toggle_task(text: &[u16], start: usize, len: usize) -> Edit {
         let line = &text[i..line_end];
         let indent = line.iter().take_while(|&&c| c == b' ' as u16).count();
         let rest = &line[indent..];
-        if len > 0 && rest.is_empty() {
+        if len > 0 && is_blank(line) {
             out.extend_from_slice(line);
             continue;
         }
@@ -577,7 +614,7 @@ pub fn headings(text: &[u16]) -> Vec<Heading> {
         let line_end = find_line_end(text, i);
         let line = &text[i..line_end];
         let spaces = line.iter().take_while(|&&c| c == b' ' as u16).count();
-        if line.iter().all(|&c| is_space_or_tab(c)) {
+        if is_blank(line) {
             // A blank line neither ends a list item nor closes a fence or a type-1 block.
         } else {
             while items.last().is_some_and(|&col| col > spaces) {
@@ -617,10 +654,7 @@ fn scan_line(
     let thematic = thematic_break_starts(line);
     let rest = loop {
         let from = line.get(col..).unwrap_or(&[]);
-        let indent = from.iter().take(4).take_while(|&&c| c == b' ' as u16).count();
-        if indent >= 4 {
-            break &[][..];
-        }
+        let Some(indent) = block_indent(from) else { break &[][..] };
         let rest = &from[indent..];
         if open.is_none()
             && !thematic.as_ref().is_some_and(|t| t.contains(&(col + indent)))
@@ -652,17 +686,13 @@ fn scan_line(
         if !ends_raw_html(rest) {
             *open = Some((OpenBlock::Html, items.len()));
         }
-    } else {
-        let level = run(b'#' as u16);
-        if (1..=6).contains(&level) && rest.get(level).is_none_or(|&c| is_space_or_tab(c)) {
-            let title = String::from_utf16_lossy(&rest[level..]);
-            let title = title.trim();
-            // A closing run of #s is decoration, but only after a space: `# C#` is "C#".
-            let stripped = title.trim_end_matches('#');
-            let title =
-                if stripped.is_empty() || stripped.ends_with([' ', '\t']) { stripped.trim_end() } else { title };
-            out.push(Heading { level, line_start, title: title.to_string() });
-        }
+    } else if let Some(level) = atx_heading_level(rest) {
+        let title = String::from_utf16_lossy(&rest[level..]);
+        let title = title.trim();
+        // A closing run of #s is decoration, but only after a space: `# C#` is "C#".
+        let stripped = title.trim_end_matches('#');
+        let title = if stripped.is_empty() || stripped.ends_with([' ', '\t']) { stripped.trim_end() } else { title };
+        out.push(Heading { level, line_start, title: title.to_string() });
     }
 }
 
@@ -790,6 +820,37 @@ mod tests {
     }
 
     #[test]
+    fn heading_replaces_every_marker_the_outline_reads() {
+        // (line, caret, level, after): the marker the outline reads as a heading is
+        // replaced, never stacked under the new one, and the indentation stays.
+        for (t, caret, level, after, caret_after) in [
+            ("#\tTitle", 0, 2, "## Title", 3),
+            ("   # a", 5, 2, "   ## a", 6),
+            ("##", 2, 1, "# ", 2),
+            ("x\r###", 3, 2, "x\r## ", 5),
+            ("## \tb", 0, 3, "### \tb", 4),
+        ] {
+            let e = set_heading(&w(t), caret, level);
+            assert_eq!(apply(t, &e).0, after, "{t:?} to H{level}");
+            assert_eq!(e.sel_start, caret_after, "caret after {t:?}");
+            // The outline reads one heading of the new level on that line.
+            let out = apply(t, &e).0;
+            let found: Vec<_> = headings(&w(&out)).into_iter().map(|h| h.level).collect();
+            assert_eq!(found, [level], "{out:?}");
+        }
+        // What the outline does not read as a heading gets the marker in front, and so
+        // does a heading inside a list item (the buttons do not look into list items).
+        for (t, after) in [
+            ("#nospace", "# #nospace"),
+            ("####### 7", "# ####### 7"),
+            ("    # code", "#     # code"),
+            ("- ## a", "# - ## a"),
+        ] {
+            assert_eq!(apply(t, &set_heading(&w(t), 0, 1)).0, after);
+        }
+    }
+
+    #[test]
     fn block_gets_blank_lines() {
         let e = insert_block(&w("ab"), 1, 0, "---", true);
         assert_eq!(apply("ab", &e), ("a\r\r---\r\rb".into(), "---".into()));
@@ -908,7 +969,27 @@ mod tests {
     }
 
     #[test]
+    fn tab_over_selection_skips_blank_lines() {
+        // A blank line does not end a list, so it does not stop Tab either: it is left
+        // alone, like the task toggle leaves it.
+        let t = "- a\r\r- b";
+        let e = indent_lines(&w(t), 0, 7, false).expect("blank line between items");
+        assert_eq!(apply(t, &e), ("    - a\r\r    - b".into(), "    - a\r\r    - b".into()));
+        let t = "    - a\r  \r\t\r    - b";
+        let e = indent_lines(&w(t), 0, t.encode_utf16().count(), true).expect("blank lines between items");
+        assert_eq!(apply(t, &e).0, "- a\r  \r\t\r- b");
+        // Still every other line has to be a list item, and at least one line must be.
+        assert_eq!(indent_lines(&w("- a\r\rb"), 0, 6, false), None);
+        assert_eq!(indent_lines(&w("x\r\r\ry"), 2, 1, false), None);
+        assert_eq!(indent_lines(&w("- a\r\r- b"), 4, 0, false), None, "a caret on a blank line");
+    }
+
+    #[test]
     fn task_toggle_over_selection_skips_blank_lines() {
+        // A line of only tabs is blank too (CommonMark), the same as for Tab.
+        let t = "- a\r\t\r- b";
+        let e = toggle_task(&w(t), 0, t.encode_utf16().count());
+        assert_eq!(apply(t, &e).0, "- [ ] a\r\t\r- [ ] b");
         let t = "- [ ] a\r\r- [x] b\rc";
         let e = toggle_task(&w(t), 0, t.encode_utf16().count());
         assert_eq!(apply(t, &e), ("- [x] a\r\r- [ ] b\r- [ ] c".into(), "- [x] a\r\r- [ ] b\r- [ ] c".into()));
