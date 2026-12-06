@@ -30,7 +30,9 @@ if (-not (Test-Path $exe)) { throw "build first: cargo build" }
 # with keyboard focus, which proves it reached the page (see Invoke-Click), and its record
 # must be a whole stderr line (after "[MyMDedit] ERROR "), written after that click began
 # and not already claimed by an earlier click — so two clicks with the same record (the
-# copy links, the downloads) need two lines. optional: may be absent (e.g. rendered as text).
+# copy links, the downloads) need two lines. optional: links that may legitimately be absent;
+# clicked when present, but neither their focus nor any record is checked. No payload uses
+# it today (f3-iframe's links are always there, so they are clicks).
 #
 # $inRenderer: no record is possible. Chromium itself refuses a link from the data: page to
 # file: or to a data: URL inside the renderer, so neither NavigationStarting nor
@@ -52,7 +54,13 @@ $cases = [ordered]@{
                              stderr = @('PreviewDownloadBlocked'); noDownloads = $true }
     'f1-download-https' = @{ clicks = [ordered]@{ 'F1HTTPS' = 'PreviewNavigationBlocked: blocked navigation to https://f1-https.mymdedit-canary.invalid/a.exe' }
                              stderr = @('Preview(Navigation|Request)Blocked'); noDownloads = $true }
-    'f3-iframe'         = @{ optional = @('F3SELF', 'F3DATA', 'F3BLANK', 'F3TOP') }
+    # The <iframe tag renders as text (render.rs FETCHING_TAGS), so the links written in
+    # its srcdoc become links of the preview page itself and reach the guard.
+    'f3-iframe'         = @{ clicks = [ordered]@{
+                                 'F3SELF'  = 'PreviewNavigationBlocked: blocked navigation to https://f3-self.mymdedit-canary.invalid/'
+                                 'F3DATA'  = $inRenderer
+                                 'F3BLANK' = 'PreviewNavigationBlocked: blocked navigation to about:blank'
+                                 'F3TOP'   = 'PreviewNavigationBlocked: blocked navigation to https://f3-top.mymdedit-canary.invalid/' } }
     'nav-click'         = @{ clicks = [ordered]@{
                                  'NAVHTTPS'      = 'PreviewNavigationBlocked: blocked navigation to https://nav-https.mymdedit-canary.invalid/'
                                  'NAVMSSETTINGS' = 'PreviewNavigationBlocked: blocked navigation to ms-settings:privacy'
