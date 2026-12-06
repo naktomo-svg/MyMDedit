@@ -203,9 +203,11 @@ impl App {
                 return;
             }
             // `None` from here on is find_all's list not fitting the text it came from: a
-            // bug, not "not found", so it is recorded and nothing is replaced.
+            // bug, not "not found": it is recorded, nothing is replaced, and the dialog says
+            // so (like its other outcomes) rather than leaving the click unanswered.
             let Some((start, end, new)) = search::replace_all(&text, &matches, query.len(), &replacement) else {
                 log::error("find_or_replace", "replace_all refused the match list find_all returned");
+                self.find_message_box(modal, "置換できませんでした");
                 return;
             };
             // One replacement over the span covering every match: one undo step, one
