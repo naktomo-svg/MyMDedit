@@ -6,9 +6,10 @@ use mymdedit_fuzz::{reference_find_all, reference_is_match_at, search};
 // scan finds (none missed, none extra, word boundaries kept); the Replace button's check
 // agrees with it for any selection, not just at the matches; next/previous pick the
 // right one from any position; and replace_all's single edit produces the text a
-// match-by-match replacement would.
+// match-by-match replacement would, while a match list find_all could not have made is
+// refused rather than sliced.
 fuzz_target!(|data: &[u8]| {
-    let Some((head, rest)) = data.split_first_chunk::<4>() else { return };
+    let Some((head, rest)) = data.split_first_chunk::<6>() else { return };
     let Ok(s) = std::str::from_utf8(rest) else { return };
     let mut parts = s.splitn(3, '\u{1}');
     let (Some(text), Some(query)) = (parts.next(), parts.next()) else { return };
@@ -17,10 +18,12 @@ fuzz_target!(|data: &[u8]| {
     let query: Vec<u16> = query.encode_utf16().collect();
     let n = text.len();
     // Any position, and any selection: one that splits a surrogate pair, or runs past the
-    // end of the text, included.
-    let from = usize::from(u16::from_le_bytes([head[0], head[1]])) % (n + 1);
-    let sel_start = usize::from(head[2]) % (n + 1);
-    let sel_len = usize::from(head[3]) % (n + 2);
+    // end of the text, included. Two bytes each, so a long text is selected anywhere, not
+    // only in its first 256 units.
+    let at = |i: usize| usize::from(u16::from_le_bytes([head[i], head[i + 1]]));
+    let from = at(0) % (n + 1);
+    let sel_start = at(2) % (n + 1);
+    let sel_len = at(4) % (n + 2);
     for (case, word) in [(false, false), (true, false), (false, true), (true, true)] {
         let m = search::find_all(&text, &query, case, word);
         assert_eq!(m, reference_find_all(&text, &query, case, word), "case {case}, word {word}");
@@ -49,4 +52,24 @@ fuzz_target!(|data: &[u8]| {
             assert!(m.is_empty());
         }
     }
+    // Any other match list (stale, out of order, overlapping, past the end, for another
+    // query length): never a panic, and accepted only when find_all could have made it.
+    let list = [sel_start, from];
+    for (matches, query_len) in [(&list[..], sel_len), (&list[..1], sel_len), (&list[..], query.len())] {
+        let accepted = search::replace_all(&text, matches, query_len, &replacement).is_some();
+        assert_eq!(accepted, replace_all_accepts(n, matches, query_len), "{matches:?} x {query_len}");
+    }
 });
+
+/// Whether `matches` of `query_len` units could be a list `find_all` returned for a text
+/// of `n` units: non-empty, ascending without overlap, inside the text.
+fn replace_all_accepts(n: usize, matches: &[usize], query_len: usize) -> bool {
+    let mut cursor = 0;
+    query_len > 0
+        && !matches.is_empty()
+        && matches.iter().all(|&m| {
+            let ok = m >= cursor && m + query_len <= n;
+            cursor = m + query_len;
+            ok
+        })
+}
