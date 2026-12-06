@@ -730,64 +730,8 @@ use rendered::RenderedPage;
 mod file;
 use file::FileState;
 
-/// `App::busy` held (inside a `ModalScope`) until dropped, so no early return or `?` can
-/// leave it set — a stuck `busy` refuses every later modal command and every close.
-struct Busy<'a>(&'a Cell<bool>);
-
-impl<'a> Busy<'a> {
-    /// `None` when `flag` is already held.
-    fn try_take(flag: &'a Cell<bool>) -> Option<Self> {
-        // Not `then_some`: that would build (and drop) a guard even when already held,
-        // and dropping it would clear the other holder's flag.
-        if flag.replace(true) { None } else { Some(Busy(flag)) }
-    }
-}
-
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
-}
-
-/// Proof that a modal of ours may be shown now, from `App::modal` until dropped. Every
-/// `App` method that shows modal UI (a prompt, a picker, a dialog, a popup menu, a
-/// browser launch that can pump DDE messages) takes `&ModalScope`, so none can be called
-/// without one — which method is modal is stated by its signature, not by a list.
-///
-/// Dropping it frees `busy` first and then runs `then` (`App::deliver_deferred`: what
-/// arrived while the modal was up), once, on every way out of the scope.
-struct ModalScope<'a> {
-    busy: Option<Busy<'a>>,
-    then: Option<Box<dyn FnOnce() + 'a>>,
-}
-
-impl<'a> ModalScope<'a> {
-    /// `None` when `flag` is already held (another modal is up); `then` is not run.
-    fn try_take(flag: &'a Cell<bool>, then: impl FnOnce() + 'a) -> Option<Self> {
-        let busy = Busy::try_take(flag)?;
-        Some(ModalScope { busy: Some(busy), then: Some(Box::new(then)) })
-    }
-
-    /// Ends the scope without running `then`: what waited stays queued for the end of
-    /// the next modal (when the session is about to end, nothing new may appear).
-    fn release_without_delivering(mut self) {
-        self.then = None;
-    }
-}
-
-impl Drop for ModalScope<'_> {
-    fn drop(&mut self) {
-        // Freed first: what `then` delivers takes it again for its own prompts.
-        drop(self.busy.take());
-        let then = self.then.take();
-        // Unwinding from a panic: no prompts now, and a second panic would abort.
-        if let Some(then) = then
-            && !std::thread::panicking()
-        {
-            then();
-        }
-    }
-}
+mod modal;
+use modal::{ModalScope, ModalState};
 
 pub struct App {
     ui: UiCell,
@@ -805,8 +749,8 @@ pub struct App {
     /// The character (`\r` or `\t`) whose key was consumed on key-down, to drop the
     /// WM_CHAR that follows; 0 for none.
     swallow_char: Cell<u16>,
-    /// Re-entrancy guard for commands that show a modal dialog.
-    busy: Cell<bool>,
+    /// Re-entrancy guard for commands that show a modal dialog (`modal`).
+    modal_state: ModalState,
     hovered: Cell<HWND>,
     /// A render request is queued (see `request_render`).
     render_pending: Cell<bool>,
@@ -870,7 +814,7 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
         suppress_dirty: Cell::new(false),
         close_confirmed: Cell::new(false),
         swallow_char: Cell::new(0),
-        busy: Cell::new(false),
+        modal_state: ModalState::default(),
         hovered: Cell::new(HWND::default()),
         wheel_accum: Cell::new(0),
         render_pending: Cell::new(false),
@@ -1657,22 +1601,6 @@ impl App {
         (st.zoom, st.scroll_ratio)
     }
 
-    /// Takes the modal re-entrancy guard; `None` when a modal of ours is already up. When
-    /// the scope ends, what waited for it is delivered (`deliver_deferred`).
-    fn modal(&self) -> Option<ModalScope<'_>> {
-        ModalScope::try_take(&self.busy, || self.deliver_deferred())
-    }
-
-    /// `modal` for something the user just asked for: refused, it beeps rather than
-    /// doing nothing without a word.
-    fn modal_or_beep(&self) -> Option<ModalScope<'_>> {
-        let modal = self.modal();
-        if modal.is_none() {
-            beep();
-        }
-        modal
-    }
-
     /// Changes the editor makes until the guard drops are the app's own, not the user's.
     /// The editor's calls that send `EN_CHANGE` take this scope (`editor::OwnChange`).
     fn suppress_dirty(&self) -> OwnChange<'_> {
@@ -1800,34 +1728,6 @@ impl App {
         // Applied onto the settings as of now, not as of when the dialog opened.
         // Re-applies the theme, fonts and preview itself when they changed.
         self.persist_settings(|s| *s = edits.apply(s));
-    }
-
-    // ---- recent folders: `recent` ----------------------------------------------------
-
-    /// Handles what waited for a modal dialog to close, unless one is up; then it runs
-    /// again when that modal's `ModalScope` ends: a waiting probe result (it opens a
-    /// discard prompt and a file picker, which must never stack on another modal) and a
-    /// disk check whose result was dropped.
-    fn deliver_deferred(&self) {
-        // Once closing is decided the window may already be destroyed (終了 runs
-        // DestroyWindow inside its command): a prompt owned by it must not appear.
-        if self.close_confirmed.get() {
-            return;
-        }
-        let Some(modal) = self.modal() else { return };
-        let pending = self.recent.take_pending();
-        match pending {
-            // When `modal` ends this runs again for the rest: the disk recheck, and a
-            // newer probe result that arrived while this one's prompts were up.
-            Some((folder, result)) => self.on_folder_probed(&modal, &folder, result),
-            None => {
-                // Nothing of its own was shown: coming back here would only loop.
-                modal.release_without_delivering();
-                if self.disk_check.take_recheck() {
-                    self.check_external_change();
-                }
-            }
-        }
     }
 
     // ---- file commands: `file`; external changes: `disk_check`; closing --------------
@@ -2351,9 +2251,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_APP_FOLDER_PROBED => {
-            if app.collect_probe_result() {
-                app.deliver_deferred();
-            }
+            app.on_folder_probe_doorbell();
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -2540,16 +2438,13 @@ unsafe extern "system" fn button_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{Busy, ModalScope, push_banner_message};
-    use std::cell::Cell;
+    use super::push_banner_message;
 
-    /// `app.rs` and the files of its child modules (`src/app/`): the source checks below
-    /// count across all of them, so moving code into a child module cannot hide it.
-    fn all_sources() -> String {
-        std::iter::once(include_str!("app.rs")).chain(CHILD_SOURCES.iter().map(|&(_, source)| source)).collect()
-    }
-
-    /// Every `.rs` file under `src/app/` (path relative to it, `/`-separated) and its text.
+    /// Every `.rs` file under `src/app/` (path relative to it, `/`-separated) and its text,
+    /// for a source check to count across `app.rs` and its children alike, so that moving
+    /// code into a child module cannot hide it. (None counts text at present: the rules
+    /// the last one checked — B2-4, deliver only through `ModalScope` — are now kept by
+    /// visibility in `app/modal.rs`.)
     /// `every_child_module_file_is_in_the_source_checks` fails when a file is missing here.
     const CHILD_SOURCES: &[(&str, &str)] = &[
         ("find.rs", include_str!("app/find.rs")),
@@ -2557,6 +2452,7 @@ mod tests {
         ("disk_check.rs", include_str!("app/disk_check.rs")),
         ("rendered.rs", include_str!("app/rendered.rs")),
         ("file.rs", include_str!("app/file.rs")),
+        ("modal.rs", include_str!("app/modal.rs")),
     ];
 
     /// A file added under `src/app/` but not to `CHILD_SOURCES` would go uncounted by the
@@ -2581,62 +2477,6 @@ mod tests {
         let mut listed: Vec<String> = CHILD_SOURCES.iter().map(|&(name, _)| name.to_string()).collect();
         listed.sort();
         assert_eq!(on_disk, listed, "add every file under src/app/ to CHILD_SOURCES");
-    }
-
-    /// B2-4: the scope's follow-up runs exactly once, after the guard is free again (it
-    /// takes the guard itself), however the scope ends; a refused scope runs nothing.
-    #[test]
-    fn modal_scope_frees_the_guard_then_delivers_once() {
-        let flag = Cell::new(false);
-        let runs = Cell::new(0);
-        let then = || {
-            assert!(!flag.get(), "the guard is free when the follow-up runs");
-            runs.set(runs.get() + 1);
-        };
-        let scope = ModalScope::try_take(&flag, then).expect("free");
-        assert!(ModalScope::try_take(&flag, || runs.set(100)).is_none(), "a second modal is refused");
-        assert!(flag.get(), "refusing leaves the first scope's guard in place");
-        assert_eq!(runs.get(), 0, "neither has delivered yet");
-        drop(scope);
-        assert_eq!((flag.get(), runs.get()), (false, 1));
-
-        // An early return (here, `?`) ends the scope the same way.
-        let early = || -> Option<()> {
-            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1))?;
-            None?
-        };
-        assert_eq!(early(), None);
-        assert_eq!((flag.get(), runs.get()), (false, 2));
-
-        // Ended without delivering: the guard is freed, the follow-up never runs.
-        ModalScope::try_take(&flag, || runs.set(100)).expect("free").release_without_delivering();
-        assert_eq!((flag.get(), runs.get()), (false, 2));
-    }
-
-    /// A scope left by a panic frees the guard but delivers nothing: no prompt while
-    /// unwinding, and no second panic (an abort) from inside the follow-up.
-    #[test]
-    fn modal_scope_delivers_nothing_while_unwinding() {
-        let flag = Cell::new(false);
-        let runs = Cell::new(0);
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _scope = ModalScope::try_take(&flag, || runs.set(runs.get() + 1)).expect("free");
-            panic!("inside the modal");
-        }));
-        assert!(unwound.is_err());
-        assert_eq!((flag.get(), runs.get()), (false, 0));
-    }
-
-    /// B2-4: what waited for a modal is delivered by `ModalScope`'s drop, not by a
-    /// `deliver_deferred()` written after each modal by hand (and forgotten in the next).
-    #[test]
-    fn deferred_work_is_delivered_by_the_scope_only() {
-        let source = &all_sources();
-        let by_hand = source.matches(concat!("drop(", "busy)")).count();
-        assert_eq!(by_hand, 0, "end the modal by dropping its ModalScope");
-        let calls = source.matches(concat!(".deliver_", "deferred()")).count();
-        // `App::modal`'s follow-up and the folder-probe doorbell (no modal of its own).
-        assert_eq!(calls, 2, "a new deliver_deferred() call: should it be a ModalScope instead?");
     }
 
     /// A heading reaches the 見出しへ移動 menu escaped exactly once: `Q&A` shows as `Q&A`
@@ -2716,22 +2556,5 @@ mod tests {
         assert_eq!(super::wheel_steps(0, 240), (2, 0));
         assert_eq!(super::wheel_steps(40, -60), (0, -60)); // direction change drops the remainder
         assert_eq!(super::wheel_steps(-90, -40), (-1, -10));
-    }
-
-    #[test]
-    fn busy_is_held_once_and_released_however_the_holder_leaves() {
-        let flag = Cell::new(false);
-        let held = Busy::try_take(&flag).expect("free");
-        assert!(Busy::try_take(&flag).is_none(), "a second modal is refused");
-        assert!(flag.get(), "refusing must not release the first holder's guard");
-        drop(held);
-        assert!(!flag.get());
-        // An early return (here, `?`) releases it too.
-        let early = || -> Option<()> {
-            let _busy = Busy::try_take(&flag)?;
-            None?
-        };
-        assert_eq!(early(), None);
-        assert!(!flag.get());
     }
 }

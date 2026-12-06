@@ -177,7 +177,7 @@ impl App {
         let Some(path) = path else {
             return refuse_drop("could not read the dropped file's name");
         };
-        if self.busy.get() {
+        if self.modal_state.is_up() {
             return refuse_drop(format!("ignored a drop while a dialog is open: {}", path.display()));
         }
         *self.file.dropped.borrow_mut() = Some(path);
