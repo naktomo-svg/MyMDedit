@@ -679,6 +679,11 @@ use doc_state::DocState;
 /// The window's handles. A module of its own so that `Cell::set` is out of reach: `ui` is
 /// written back only through `update` (`App::update_ui`), never as a get/set pair between
 /// which a re-entrant call could change a field that the `set` then overwrites.
+///
+/// The limit of that: inside `update`, `*ui = copy` still compiles, and a `copy` taken
+/// earlier (from `get`, or built from scratch) overwrites every field with what it held
+/// then. The types cannot stop it (`Ui` is `Copy`, and `&mut Ui` can always be assigned
+/// whole); the rule is to assign only the fields being changed, never `*ui`.
 mod ui_cell {
     use std::cell::Cell;
 
@@ -939,7 +944,8 @@ impl App {
     /// The only way `ui` changes (`UiCell` has no other). `f` gets the current value and
     /// nothing can run between the read and the write back, so a field another path
     /// changed in the meantime (the find dialog's handle, cleared by FR_DIALOGTERM) is
-    /// never overwritten with a stale copy. `f` must not call into `App` or Win32.
+    /// never overwritten with a stale copy. `f` must not call into `App` or Win32, and
+    /// must assign only the fields it changes, never `*ui` whole (see `ui_cell`).
     fn update_ui(&self, f: impl FnOnce(&mut Ui)) {
         self.ui.update(f);
     }
@@ -1081,18 +1087,19 @@ impl App {
 
             self.find.init();
 
-            let built = Ui {
-                hwnd,
-                editor: editor.hwnd(),
-                tooltip,
-                error_close,
-                buttons,
-                file_menu: GetSubMenu(menu, 0),
-                accel,
-                dpi,
-                fonts: Fonts::default(),
-            };
-            self.update_ui(|ui| *ui = built);
+            // Field by field, not `*ui = …`: whatever else is in `ui` by now stays (the
+            // fonts come next, from `create_fonts`).
+            let (editor, file_menu) = (editor.hwnd(), GetSubMenu(menu, 0));
+            self.update_ui(|ui| {
+                ui.hwnd = hwnd;
+                ui.editor = editor;
+                ui.tooltip = tooltip;
+                ui.error_close = error_close;
+                ui.buttons = buttons;
+                ui.file_menu = file_menu;
+                ui.accel = accel;
+                ui.dpi = dpi;
+            });
             self.create_fonts();
             // `reapply_display` minus the render: there is no preview yet, and the first
             // render follows the document's load.
