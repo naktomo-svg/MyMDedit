@@ -15,10 +15,12 @@ param([string[]]$Only)
 # are real mouse input). Takes about 6 minutes.
 #
 # Other MyMDedit processes (the user's own, another worktree's) may keep running: the
-# only ones stopped are what an interrupted run of these tools left behind (this
-# checkout's exe opened on one of its payloads; see Stop-OwnApp), and winapp targets the
-# launched app's own window. Still never run two of these at once: the output folder
-# %TEMP%\mymdedit-security-out is fixed, and the clicks are real mouse input.
+# only ones stopped are what these tools left behind (run-payload.ps1's app, or an
+# interrupted run-all.ps1's; see Reset-PayloadDir), and winapp targets the launched
+# app's own window. Still never run two of these at once: the output folder
+# %TEMP%\mymdedit-security-out is fixed, and the clicks are real mouse input. Nor open a
+# payload in any other MyMDedit meanwhile: the listener and the TCP watcher see the whole
+# machine, so another process's traffic could satisfy a positive control.
 
 $repo = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $exe = "$repo\target\debug\MyMDedit.exe"
@@ -182,9 +184,14 @@ foreach ($name in $cases.Keys) {
     $fail = [System.Collections.Generic.List[string]]::new()
     $script:invoked = [System.Collections.Generic.List[string]]::new()
     $dir = Join-Path $outRoot $name
-    Stop-OwnApp $exe $repo $outRoot
-    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-    New-Item -ItemType Directory -Force $dir | Out-Null
+    # A leftover that cannot be cleared would share its profile and browser process with
+    # the new app (no netlog of its own): the payload fails unlaunched.
+    $why = Reset-PayloadDir $exe $repo $outRoot $dir
+    if ($why) {
+        $results[$name] = "FAIL: cleanup failed (observation broken): $why"
+        Write-Host "$name : $($results[$name])"
+        continue
+    }
 
     $script:stderrPath = "$dir\stderr.txt"
     $listenerLog = "$dir\listener.txt"; $tcpLog = "$dir\tcp.txt"; $netlog = "$dir\netlog.json"

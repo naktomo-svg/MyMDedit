@@ -9,7 +9,7 @@ if (-not (Test-Path $exe)) { throw "build first: cargo build" }
 . "$PSScriptRoot\isolated-app.ps1"
 $outRoot = Join-Path $env:TEMP "mymdedit-security-out"
 $dir = Join-Path $outRoot $Name
-Stop-OwnApp $exe $repo $outRoot
-if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+$why = Reset-PayloadDir $exe $repo $outRoot $dir
+if ($why) { throw "cleanup failed, not launching: $why" }
 $p = Start-IsolatedApp $exe "$repo\tests\security\$Name.md" $dir "$dir\netlog.json"
 $p.Id

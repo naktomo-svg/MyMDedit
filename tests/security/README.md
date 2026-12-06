@@ -19,12 +19,21 @@ cargo build
 PASS/FAIL を出す。陽性対照（https の画像）が観測できないときは「observation broken」として FAIL にする。
 マウスでクリックできない（画面のロック中など）ときは UIA Invoke でクリックし、結果にそう書き添える。
 
-ほかの MyMDedit（ふだん使っているもの、別の worktree のもの）は動かしたままでよい。止めるのは、前に中断した
-`run-all.ps1`・`run-payload.ps1` が残したアプリ（この checkout の `target\debug\MyMDedit.exe` を、この checkout の
-`tests\security\` のペイロードで開いたもの。exe のパスとコマンドラインで見分ける）だけで、`winapp` の操作と
-前面への切り替えは、起動したアプリのウィンドウ（HWND）にだけ向ける（`winapp ui … -a MyMDedit` は、MyMDedit が
-複数あると前面か最大のウィンドウを自分で選ぶため）。ただし 2 つの `run-all.ps1` を同時に流してはいけない
-（出力先の `%TEMP%\mymdedit-security-out` が同じで、クリックは本物のマウス入力のため）。
+ほかの MyMDedit（ふだん使っているもの、別の worktree のもの）は動かしたままでよい。止めるのは、この道具が
+残したアプリだけ。`run-payload.ps1` は毎回アプリを起動したまま終わり、次の `run-payload.ps1` か `run-all.ps1` が
+それを止める（中断した `run-all.ps1` の残りも同じ）。見分け方は次のどちらか。
+- この checkout の `target\debug\MyMDedit.exe` を、この checkout の `tests\security\` のペイロードで開いたもの（exe のパスとコマンドライン）。
+- `--user-data-dir` が `%TEMP%\mymdedit-security-out\` の下にある WebView2 ブラウザープロセスの親（パスの別名、たとえばジャンクション経由でも見分けられる）。
+
+残りを止められないとき（15 秒たっても終わらない、出力先のフォルダを消せない）は、新しいアプリを起動しない。
+起動すると、残ったアプリのプロファイルと WebView2 ブラウザープロセスを使い回し、netlog の引数が効かないため。
+`run-payload.ps1` は例外で止まり、`run-all.ps1` はそのペイロードを `cleanup failed (observation broken)` の FAIL にする。
+`winapp` の操作と前面への切り替えは、起動したアプリのウィンドウ（HWND）にだけ向ける（`winapp ui … -a MyMDedit` は、
+MyMDedit が複数あると前面か最大のウィンドウを自分で選ぶため）。
+
+ただし、2 つの `run-all.ps1` を同時に流してはいけない。出力先の `%TEMP%\mymdedit-security-out` が同じで、クリックは本物のマウス入力のため。
+また、リスナー（127.0.0.1:18440-18459）と TCP 表の監視はマシン全体を見ている。ほかの MyMDedit が同じペイロードを開いていると、
+陽性対照がそのプロセスの通信で満たされることがありうる。流している間は、ほかの MyMDedit でペイロードを開かない。
 
 クリックは 1 つずつ、ページに届いたことと止められたことを確かめる。届いたことは、クリックの前に
 フォーカスのなかったリンクが、クリックの後にキーボードフォーカスを持つこと（UIA の `HasKeyboardFocus`）で見る。
@@ -65,8 +74,8 @@ TCP 表を見るのは `unc-leak` だけで、`nav-click` では見ていない�
 - `tools/run-payload.ps1 <名前>`：1 つだけ起動し、PID を出す。`run-all.ps1` と同じく新しい APPDATA/LOCALAPPDATA で起動し、
   netlog・stderr・stdout を `%TEMP%\mymdedit-security-out\<名前>\`（`netlog.json`・`stderr.txt`・`stdout.txt`）に出す。
   クリックと判定はしない。
-- `tools/isolated-app.ps1`：上の 2 つが読み込む、アプリの起動（分けた APPDATA/LOCALAPPDATA と netlog）と、
-  残ったアプリの停止の関数。
+- `tools/isolated-app.ps1`：上の 2 つが読み込む関数。アプリの起動（分けた APPDATA/LOCALAPPDATA と netlog）と、
+  残ったアプリの停止、出力先のフォルダの作り直しをする。
 - `tools/check_netlog.py <netlog> [--allow ホスト] [--require ホスト]`：netlog の合否判定。
 - `tools/netlog_hosts.py <netlog>`：netlog の中身をホストごとにまとめる（調査用）。
 - `tools/listener.py <出力ファイル> <秒数>`：127.0.0.1:18440-18459 で TCP を待ち受ける。

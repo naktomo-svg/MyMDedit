@@ -2,33 +2,60 @@
 # without touching any other MyMDedit (the user's own, or another worktree's) or the
 # user's settings and WebView2 profile.
 
-# Stops what an earlier, interrupted run of these tools left running: only processes of
-# this checkout's exe ($Exe, compared by full path) that were opened on a payload of this
-# checkout (command line naming $Repo\tests\security\). Any other MyMDedit is left alone.
-# Then waits for the WebView2 browser processes of the tools' profiles (user data folders
-# under $OutRoot, which only these tools use) to exit, so their folders can be removed.
-# A new launch never needs that wait for its browser arguments: each launch gets a fresh
-# profile, and WebView2 shares a browser process only within one user data folder.
-function Stop-OwnApp([string]$Exe, [string]$Repo, [string]$OutRoot) {
+# The msedgewebview2 processes whose user data folder is under $Root (a full path; the
+# tools' profiles live only there).
+function Get-ToolWebView([string]$Root) {
+    $prefix = $Root.TrimEnd('\') + '\'
+    @(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match '--user-data-dir="?([^"]+)' -and
+                $Matches[1].StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+# Makes $Dir (a payload's output folder under $OutRoot) fresh and empty for a new launch.
+# Returns '' on success, else why not; the caller must then not launch (a new app would
+# share the leftover's profile and WebView2 browser process, so its netlog arguments
+# would not apply). run-payload.ps1 leaves its app running every time, and an
+# interrupted run-all.ps1 can too; those are stopped first. A leftover is either of
+#  - a process of this checkout's exe ($Exe, by full path) opened on a payload of this
+#    checkout (command line naming $Repo\tests\security\), or
+#  - a MyMDedit.exe that is the parent of a WebView2 browser process using a profile
+#    under $OutRoot: what these tools launched, however its path was spelled (a junction
+#    or another worktree's run of these tools, whose leftovers would equally hold the
+#    folder or feed the machine-wide listener and TCP watcher).
+# Any other MyMDedit (the user's own, another worktree's app not run by these tools) is
+# left alone. Then waits up to 15 s for those apps and the WebView2 processes of the
+# tools' profiles to exit, so the folder can be removed. A new launch never needs that
+# wait for its browser arguments: each launch gets a fresh profile, and WebView2 shares a
+# browser process only within one user data folder.
+function Reset-PayloadDir([string]$Exe, [string]$Repo, [string]$OutRoot, [string]$Dir) {
     $exePath = [IO.Path]::GetFullPath($Exe)
     $payloads = [IO.Path]::GetFullPath("$Repo\tests\security") + '\'
-    $own = @(Get-CimInstance Win32_Process -Filter "Name = 'MyMDedit.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq $exePath -and $_.CommandLine -and
-                $_.CommandLine.IndexOf($payloads, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    $root = [IO.Path]::GetFullPath($OutRoot)
+    $apps = @(Get-CimInstance Win32_Process -Filter "Name = 'MyMDedit.exe'" -ErrorAction SilentlyContinue)
+    $parents = @(Get-ToolWebView $root | ForEach-Object { $_.ParentProcessId })
+    $own = @($apps | Where-Object {
+            ($_.ProcessId -in $parents) -or
+            ($_.ExecutablePath -and $_.ExecutablePath -ieq $exePath -and $_.CommandLine -and
+                $_.CommandLine.IndexOf($payloads, [StringComparison]::OrdinalIgnoreCase) -ge 0) })
     foreach ($p in $own) {
         Write-Host "  stopping leftover MyMDedit $($p.ProcessId) ($($p.CommandLine))"
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
-    $root = [IO.Path]::GetFullPath($OutRoot)
     $until = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $until) {
-        $browsers = @(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
-        $apps = @($own | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
-        if (-not $browsers -and -not $apps) { return }
+    while ($true) {
+        $left = @($own | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }) + @(Get-ToolWebView $root)
+        if (-not $left) { break }
+        if ((Get-Date) -ge $until) {
+            return "still running after 15 s: $(($left | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ')"
+        }
         Start-Sleep -Milliseconds 500
     }
-    Write-Host "  WebView2 processes under $root still running after 15 s"
+    if (Test-Path $Dir) {
+        try { Remove-Item -Recurse -Force $Dir -ErrorAction Stop } catch { return "cannot remove ${Dir}: $_" }
+    }
+    if (Test-Path $Dir) { return "$Dir still exists" }
+    try { New-Item -ItemType Directory $Dir -ErrorAction Stop | Out-Null } catch { return "cannot create ${Dir}: $_" }
+    return ''
 }
 
 # Starts $Exe on $Doc with APPDATA/LOCALAPPDATA under $Dir (Roaming, Local; created here)
