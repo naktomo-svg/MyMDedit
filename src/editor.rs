@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, ERROR_NO_SCROLLBARS, HWND, RECT};
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::UI::Controls::RichEdit::{
     CFM_COLOR, CFM_FACE, CFM_SIZE, CHARFORMAT2W, CHARRANGE, EM_EXGETSEL, EM_EXLIMITTEXT, EM_EXSETSEL, EM_GETTEXTEX,
@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SB_VERT, SCROLLINFO, SIF_ALL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPY, WM_CUT, WM_PASTE, WS_CHILD, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::{PCSTR, w};
+use windows::core::{HRESULT, PCSTR, w};
 
 use crate::line_endings::{self, LineEnding};
 use crate::md_ops::Edit;
@@ -340,19 +340,38 @@ impl Editor {
         send(self.0, EM_SETRECT, 0, &inner as *const _ as isize);
     }
 
-    /// Vertical scroll position as 0 (top) ..= 1 (bottom).
-    pub fn scroll_ratio(&self) -> f64 {
+    /// Vertical scroll position as 0 (top) ..= 1 (bottom), or `None` when it cannot be read
+    /// (the caller then leaves the preview where it is).
+    pub fn scroll_ratio(&self) -> Option<f64> {
         let mut si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
-        unsafe {
-            if GetScrollInfo(self.0, SB_VERT, &mut si).is_err() {
-                return 0.0;
-            }
-        }
         // nPos rather than EM_GETSCROLLPOS: the latter is limited to 16 bits, so on a long
         // document the preview stopped following past ~65535 pixels.
-        let scrollable = si.nMax - si.nMin + 1 - si.nPage as i32;
-        if scrollable <= 0 { 0.0 } else { ((si.nPos - si.nMin) as f64 / scrollable as f64).clamp(0.0, 1.0) }
+        match unsafe { GetScrollInfo(self.0, SB_VERT, &mut si) } {
+            Ok(()) => Some(ratio_of(&si)),
+            Err(e) => ratio_without_scroll_info(e),
+        }
     }
+}
+
+/// `si`'s position as 0 (top) ..= 1 (bottom); 0 when there is nothing to scroll.
+fn ratio_of(si: &SCROLLINFO) -> f64 {
+    let scrollable = si.nMax - si.nMin + 1 - si.nPage as i32;
+    if scrollable <= 0 { 0.0 } else { ((si.nPos - si.nMin) as f64 / scrollable as f64).clamp(0.0, 1.0) }
+}
+
+/// The ratio when `GetScrollInfo` failed with `e`.
+///
+/// `ERROR_NO_SCROLLBARS` is the ordinary case, not a fault: RichEdit takes `WS_VSCROLL` off
+/// at creation and sets up its scroll bar only once the text first overflows, so an empty
+/// or short document answers this on every poll — and is at the top. Anything else (the
+/// window gone) says nothing about the position: `None` keeps the preview where it is,
+/// and the failure is recorded once, as the timer asks 20 times a second.
+fn ratio_without_scroll_info(e: windows::core::Error) -> Option<f64> {
+    if e.code() == HRESULT::from_win32(ERROR_NO_SCROLLBARS.0) {
+        return Some(0.0);
+    }
+    crate::win::error_once("GetScrollInfo", "editor scroll ratio", e);
+    None
 }
 
 #[cfg(test)]
@@ -370,6 +389,46 @@ mod tests {
         let gone = super::Editor(windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _));
         gone.set_padding(16);
         assert!(crate::win::reported_once("GetClientRect", "editor padding"));
+    }
+
+    /// A scroll position that cannot be read is no reason to send the preview to the top:
+    /// the timer asks 20 times a second, so the failure is recorded once.
+    #[test]
+    fn an_unreadable_scroll_position_is_recorded_once() {
+        let gone = super::Editor(windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _));
+        assert_eq!(gone.scroll_ratio(), None);
+        assert!(crate::win::reported_once("GetScrollInfo", "editor scroll ratio"));
+    }
+
+    /// RichEdit sets up its scroll bar only once the text first overflows: until then
+    /// every poll fails with ERROR_NO_SCROLLBARS, and the answer is the top, unrecorded.
+    #[test]
+    fn no_scroll_bar_yet_is_the_top_and_not_a_fault() {
+        use windows::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, ERROR_NO_SCROLLBARS};
+        let error = |code: windows::Win32::Foundation::WIN32_ERROR| {
+            windows::core::Error::from(windows::core::HRESULT::from_win32(code.0))
+        };
+        assert_eq!(super::ratio_without_scroll_info(error(ERROR_NO_SCROLLBARS)), Some(0.0));
+        assert!(!crate::win::reported_once("GetScrollInfo", "editor scroll ratio"));
+        assert_eq!(super::ratio_without_scroll_info(error(ERROR_INVALID_WINDOW_HANDLE)), None);
+        assert!(crate::win::reported_once("GetScrollInfo", "editor scroll ratio"));
+    }
+
+    #[test]
+    fn the_ratio_is_the_position_over_what_can_scroll() {
+        use windows::Win32::UI::WindowsAndMessaging::SCROLLINFO;
+        let si =
+            |min, max, page, pos| SCROLLINFO { nMin: min, nMax: max, nPage: page, nPos: pos, ..Default::default() };
+        // 0..=999 with a 200 page scrolls 800.
+        assert_eq!(super::ratio_of(&si(0, 999, 200, 0)), 0.0);
+        assert_eq!(super::ratio_of(&si(0, 999, 200, 400)), 0.5);
+        assert_eq!(super::ratio_of(&si(0, 999, 200, 800)), 1.0);
+        assert_eq!(super::ratio_of(&si(100, 1099, 200, 500)), 0.5);
+        // Out of range positions are clamped; nothing to scroll is the top.
+        assert_eq!(super::ratio_of(&si(0, 999, 200, 900)), 1.0);
+        assert_eq!(super::ratio_of(&si(0, 999, 200, -5)), 0.0);
+        assert_eq!(super::ratio_of(&si(0, 99, 200, 0)), 0.0);
+        assert_eq!(super::ratio_of(&si(0, 0, 0, 0)), 0.0);
     }
 
     #[test]

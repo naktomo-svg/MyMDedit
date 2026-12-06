@@ -1670,7 +1670,10 @@ impl App {
     }
 
     fn poll_scroll(&self) {
-        let ratio = self.editor().scroll_ratio();
+        // Unreadable (already recorded): the preview stays where it last followed to.
+        let Some(ratio) = self.editor().scroll_ratio() else {
+            return;
+        };
         let changed = {
             let mut st = self.state.borrow_mut();
             let changed = (st.scroll_ratio - ratio).abs() > 1e-4;
