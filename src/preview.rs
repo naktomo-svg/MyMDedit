@@ -1047,16 +1047,18 @@ pub fn runtime_version() -> Option<String> {
     }
 }
 
+/// Called on every layout (each step of a resize), so a failure is recorded once
+/// (`win::error_once`), not on every layout.
 pub fn set_bounds(app: &App, bounds: RECT) {
     let controller = {
         let mut p = app.preview.borrow_mut();
         p.bounds = bounds;
         p.controller.clone()
     };
-    if let Some(c) = controller {
-        unsafe {
-            log::if_err("Preview SetBounds", c.SetBounds(bounds));
-        }
+    if let Some(c) = controller
+        && let Err(e) = unsafe { c.SetBounds(bounds) }
+    {
+        crate::win::error_once("Preview SetBounds", "preview bounds", e);
     }
 }
 
