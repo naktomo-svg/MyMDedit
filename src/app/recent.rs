@@ -28,12 +28,15 @@ use crate::win::{WM_APP_FOLDER_PROBED, menu_text, wide};
 /// A probe's result: the folder it listed, and whether that worked.
 type ProbeResult = (String, Result<(), ProbeFailure>);
 
-/// Why a folder could not be listed, and whether that means it is gone. Decided on the
-/// probe's thread: telling "gone" from "out of reach" can mean looking at the drive or
-/// share as well, which blocks just as the listing does.
-pub(super) struct ProbeFailure {
-    error: std::io::Error,
-    gone: bool,
+/// Why a folder could not be checked.
+pub(super) enum ProbeFailure {
+    /// It could not be listed, and whether that means it is gone. Decided on the probe's
+    /// thread: telling "gone" from "out of reach" can mean looking at the drive or share
+    /// as well, which blocks just as the listing does.
+    Listing { error: std::io::Error, gone: bool },
+    /// The probe ended without a result (it panicked; the panic hook has recorded why).
+    /// Nothing is known about the folder itself.
+    NoResult,
 }
 
 /// Lists `folder` far enough to know it can be listed: one entry is enough, and an empty
@@ -42,7 +45,7 @@ pub(super) struct ProbeFailure {
 fn probe_folder(folder: &Path) -> Result<(), ProbeFailure> {
     std::fs::read_dir(folder)
         .and_then(|mut it| it.next().transpose().map(|_| ()))
-        .map_err(|error| ProbeFailure { gone: document::is_gone(&error, folder), error })
+        .map_err(|error| ProbeFailure::Listing { gone: document::is_gone(&error, folder), error })
 }
 
 /// A recent folder's menu item text: its name, then the full path in the right-hand
@@ -59,7 +62,7 @@ fn recent_label(folder: &str) -> String {
 
 /// The probe worker's body: `probe` the folder, send the result through `tx`, then ring
 /// `doorbell`. A result is sent however the body ends (`deliver`) — on a panic anywhere in
-/// it, a failure that is not "gone", so the entry stays — because the result is the only
+/// it, `ProbeFailure::NoResult`, so the entry stays — because the result is the only
 /// thing that ends `probing`: without one, every later click on that folder only beeps.
 fn run_probe(
     folder: String,
@@ -71,10 +74,7 @@ fn run_probe(
     deliver(
         "FolderProbe",
         tx,
-        move || {
-            let error = std::io::Error::other("the folder probe ended without a result");
-            (probed, Err(ProbeFailure { error, gone: false }))
-        },
+        move || (probed, Err(ProbeFailure::NoResult)),
         move || {
             let result = probe(Path::new(&folder));
             (folder, result)
@@ -251,7 +251,7 @@ impl App {
         match result {
             Ok(()) => {}
             // Not `ErrorKind::NotFound`: an unreachable UNC path (ERROR_BAD_NETPATH) is one too.
-            Err(ProbeFailure { error, gone: true }) => {
+            Err(ProbeFailure::Listing { error, gone: true }) => {
                 self.report_error(
                     "OpenFromFolder",
                     &format!("このフォルダは見つかりません: {folder}（最近使ったフォルダから削除しました）"),
@@ -260,7 +260,7 @@ impl App {
                 self.remove_recent_folder(&folder);
                 return;
             }
-            Err(ProbeFailure { error, .. }) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(ProbeFailure::Listing { error, .. }) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 self.report_error(
                     "OpenFromFolder",
                     &format!("このフォルダにアクセスする権限がありません: {folder}"),
@@ -268,12 +268,18 @@ impl App {
                 );
                 return;
             }
-            Err(ProbeFailure { error, .. }) => {
+            Err(ProbeFailure::Listing { error, .. }) => {
                 self.report_error(
                     "OpenFromFolder",
                     &format!("このフォルダを読み取れませんでした: {folder}（ネットワークドライブが切断されている可能性があります）"),
                     Some(&error),
                 );
+                return;
+            }
+            // Nothing is known about the folder: no cause is guessed at, and the entry
+            // stays (the panic itself is already recorded).
+            Err(ProbeFailure::NoResult) => {
+                self.show_in_banner(&format!("このフォルダを確認できませんでした: {folder}"));
                 return;
             }
         }
@@ -311,8 +317,9 @@ mod tests {
         assert!(outcome.is_err());
         let (folder, result) = rx.try_recv().expect("a result");
         assert_eq!(folder, "C:\\notes");
-        // Not "gone": the entry stays, as for any failure that may well pass.
-        assert!(result.is_err_and(|f| !f.gone));
+        // Marked as no result at all: not "gone", so the entry stays, and the banner says
+        // the folder could not be checked rather than guessing at a cause.
+        assert!(matches!(result, Err(ProbeFailure::NoResult)));
         assert!(rang.get());
     }
 
@@ -342,15 +349,15 @@ mod tests {
     #[test]
     fn a_deleted_folder_is_gone() {
         let folder = std::env::temp_dir().join(format!("mymdedit-recent-gone-{}", std::process::id()));
-        assert!(probe_folder(&folder).is_err_and(|f| f.gone));
+        assert!(matches!(probe_folder(&folder), Err(ProbeFailure::Listing { gone: true, .. })));
     }
 
     /// The probe says 3 (path not found) here, as for a deleted folder; the entry must stay.
     #[test]
     fn a_folder_on_a_drive_that_is_not_there_is_not_gone() {
         let folder = document::tests::unused_drive().join("notes");
-        let failure = probe_folder(&folder).expect_err("no drive, no listing");
-        assert_eq!(failure.error.raw_os_error(), Some(3));
-        assert!(!failure.gone);
+        let Err(ProbeFailure::Listing { error, gone }) = probe_folder(&folder) else { panic!("no drive, no listing") };
+        assert_eq!(error.raw_os_error(), Some(3));
+        assert!(!gone);
     }
 }
