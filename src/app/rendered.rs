@@ -26,6 +26,12 @@ pub(super) struct RenderedPage {
     copy_token: u64,
 }
 
+/// A copy token for one render, made only by `RenderedPage::new_token`: the field is
+/// private to this module, so no other code can hand `render` a token of its own choosing
+/// (a fixed or guessable one would let the document forge a copy button). Neither `Copy`
+/// nor `Clone`: `render` uses it up, so one token cannot go to two renders.
+pub(super) struct CopyToken(u64);
+
 impl RenderedPage {
     /// A copy token for the next render. A fresh one per render: the document cannot learn
     /// it, so it cannot forge a copy button, and a click on a page already replaced names
@@ -34,15 +40,18 @@ impl RenderedPage {
     ///
     /// Apart from `render` so that it can be taken before `state` is borrowed for the
     /// settings: it calls the OS, and records its failure.
-    pub(super) fn new_token() -> u64 {
-        win::secure_random_u64()
-            .inspect_err(|e| log::error("secure_random_u64", e))
-            .unwrap_or_else(|_| document::random_u64())
+    pub(super) fn new_token() -> CopyToken {
+        CopyToken(
+            win::secure_random_u64()
+                .inspect_err(|e| log::error("secure_random_u64", e))
+                .unwrap_or_else(|_| document::random_u64()),
+        )
     }
 
     /// Renders `markdown` with `copy_token` (from `new_token`). The token the page keeps is
     /// the one its links were written with: they cannot come apart.
-    pub(super) fn render(markdown: &str, settings: &AppSettings, copy_token: u64) -> Self {
+    pub(super) fn render(markdown: &str, settings: &AppSettings, copy_token: CopyToken) -> Self {
+        let CopyToken(copy_token) = copy_token;
         let rendered = render::to_html_document(markdown, settings, copy_token);
         RenderedPage { html: Rc::new(rendered.html), code_blocks: rendered.code_blocks, copy_token }
     }
@@ -70,7 +79,7 @@ mod tests {
 
     #[test]
     fn a_link_of_the_page_copies_its_block() {
-        let page = RenderedPage::render(MARKDOWN, &AppSettings::default(), 0xab);
+        let page = RenderedPage::render(MARKDOWN, &AppSettings::default(), CopyToken(0xab));
         assert!(page.html().contains(&link(0xab, 1)), "the page's links carry the page's token");
         assert_eq!(page.code_for_copy_link(&link(0xab, 0)).as_deref(), Some("first"));
         assert_eq!(page.code_for_copy_link(&link(0xab, 1)).as_deref(), Some("second"));
@@ -81,8 +90,8 @@ mod tests {
     /// where the new one has a block at that index.
     #[test]
     fn a_link_of_a_replaced_page_names_nothing() {
-        let old = RenderedPage::render(MARKDOWN, &AppSettings::default(), 0xab);
-        let page = RenderedPage::render(MARKDOWN, &AppSettings::default(), 0xcd);
+        let old = RenderedPage::render(MARKDOWN, &AppSettings::default(), CopyToken(0xab));
+        let page = RenderedPage::render(MARKDOWN, &AppSettings::default(), CopyToken(0xcd));
         assert!(old.code_for_copy_link(&link(0xab, 0)).is_some());
         assert_eq!(page.code_for_copy_link(&link(0xab, 0)), None);
         assert_eq!(page.code_for_copy_link(&link(0xcd, 0)).as_deref(), Some("first"));
@@ -98,6 +107,6 @@ mod tests {
 
     #[test]
     fn each_render_gets_its_own_token() {
-        assert_ne!(RenderedPage::new_token(), RenderedPage::new_token());
+        assert_ne!(RenderedPage::new_token().0, RenderedPage::new_token().0);
     }
 }
