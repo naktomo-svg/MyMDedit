@@ -54,6 +54,31 @@ impl DiskCheckState {
     }
 }
 
+/// The worker's body: `check` the file, send the verdict through `tx`, then ring
+/// `doorbell`. A verdict is sent even when `check` panics — "unchanged", as for a file
+/// that could not be looked at (`check_disk`) — because the result is the only thing that
+/// clears `running`: without one, no check would ever run again, and nobody would know.
+fn run_check(
+    path: PathBuf,
+    recorded: FileStamp,
+    tx: &Sender<CheckResult>,
+    check: impl FnOnce(&Path, FileStamp) -> DiskChange,
+    doorbell: impl FnOnce(),
+) {
+    // Unwind safety: `check` only reads the path and the stamp, and owns nothing that
+    // outlives the panic.
+    let change =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path, recorded))).unwrap_or_else(|_| {
+            // The panic hook has already recorded what and where.
+            log::error("DiskCheck", "the check panicked; taken as unchanged");
+            DiskChange::Unchanged
+        });
+    if tx.send((path, recorded, change)).is_err() {
+        return; // The app is gone.
+    }
+    doorbell();
+}
+
 impl App {
     /// The window was activated. Coming back from another program is when its changes to
     /// the file show up. Posted, not checked here: the check may show a dialog, and
@@ -95,16 +120,12 @@ impl App {
         let hwnd = self.hwnd().0 as isize;
         let tx = self.disk_check.tx.clone();
         let spawned = spawn_worker("DiskCheck", move || {
-            let change = document::check_disk(&path, recorded);
-            if tx.send((path, recorded, change)).is_err() {
-                return; // The app is gone.
-            }
-            unsafe {
+            run_check(path, recorded, &tx, document::check_disk, || unsafe {
                 if let Err(e) = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_DISK_CHECKED, WPARAM(0), LPARAM(0)) {
                     // The result waits in the channel; the next activation collects it.
                     log::error("check_external_change PostMessage", &e);
                 }
-            }
+            });
         });
         if spawned.is_err() {
             // Already logged; the next activation tries again.
@@ -143,5 +164,43 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a_stamp() -> (PathBuf, FileStamp) {
+        let path = std::env::temp_dir().join(format!("mymdedit-diskcheck-{:016x}.md", document::random_u64()));
+        std::fs::write(&path, "a").unwrap();
+        let stamp = document::stamp(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        (path, stamp)
+    }
+
+    /// B2-6: a check that panics still delivers a verdict and rings the doorbell, or
+    /// `running` stays set and no check ever runs again.
+    #[test]
+    fn a_check_that_panics_still_reports() {
+        let (path, stamp) = a_stamp();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rang = Cell::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_check(path.clone(), stamp, &tx, |_, _| panic!("check_disk panicked"), || rang.set(true));
+        }));
+        assert!(outcome.is_ok(), "the panic escaped the worker's body");
+        assert_eq!(rx.try_recv().unwrap(), (path, stamp, DiskChange::Unchanged));
+        assert!(rang.get());
+    }
+
+    #[test]
+    fn a_check_reports_its_verdict() {
+        let (path, stamp) = a_stamp();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rang = Cell::new(false);
+        run_check(path.clone(), stamp, &tx, |_, _| DiskChange::Missing, || rang.set(true));
+        assert_eq!(rx.try_recv().unwrap(), (path, stamp, DiskChange::Missing));
+        assert!(rang.get());
     }
 }
