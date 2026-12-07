@@ -20,6 +20,14 @@ pwsh -File .\tests\security\tools\run-all.ps1 -Only unc-leak,nav-click
 知らない名前が 1 つでもある（打ち間違い）か、名前が 1 つもないときは、何も流さずに知っている名前の一覧を出して
 終了コード 2 で終わる。終了コード 0 は、選んだペイロードが全部流れて全部 PASS だったときだけ（FAIL があれば 1）。
 
+PowerShell 7（`pwsh`）で流す。Windows PowerShell 5.1（`powershell.exe`）から呼ぶと、`run-all.ps1`・`run-payload.ps1`・`tcpwatch.ps1` は
+何もせずに終了コード 2 で終わる（`-File`、`-Command "& …; exit $LASTEXITCODE"`、5.1 のセッションの `$LASTEXITCODE` のどれでも。
+`-Command "& …"` だけは 5.1 の決まりで 1 になる）。この判定は 5.1 がファイルを最後まで読めて初めて動くため、`tools\` の
+`.ps1` は UTF-8 の BOM 付きにし、5.1 が読めない書き方を使わない。BOM がないと 5.1 は ANSI のコードページで読んで
+日本語の行で構文エラーになり、構文エラーと `#Requires -Version 7` はどちらも終了コードを残さないため、0 で終わる呼び方があった。
+`run-all.ps1` は毎回、最初に `tools\` の全 `.ps1` について、BOM のない非 ASCII と 5.1 での構文エラーがないことを確かめ、
+あれば何も流さずに終了コード 2 で終わる。
+
 ペイロードごとに新しい APPDATA/LOCALAPPDATA（`%TEMP%\mymdedit-security-out\<名前>\Roaming`・`Local`）でアプリを起動し
 （ユーザーの設定と WebView2 のプロファイルには触れない。呼び出したシェルの環境変数は起動の後に元へ戻す）、クリックしてから、netlog・リスナー・TCP 表・stderr・ダウンロードフォルダ・プロファイルを照合して
 PASS/FAIL を出す。陽性対照（https の画像）が観測できないときは「observation broken」として FAIL にする。
