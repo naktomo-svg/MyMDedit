@@ -85,12 +85,14 @@ FrameNavigationStarting のハンドラーまで届いたことは、外側の�
 - `tools/run-all.ps1 [-Only 名前,…]`：上の表を全部流す（`-Only` の書き方と終了コードは「まとめて流す」を参照）。
 - `tools/run-payload.ps1 <名前>`：1 つだけ起動し、PID を出す。`run-all.ps1` と同じく新しい APPDATA/LOCALAPPDATA で起動し、
   netlog・stderr・stdout を `%TEMP%\mymdedit-security-out\<名前>\`（`netlog.json`・`stderr.txt`・`stdout.txt`）に出す。
-  クリックと判定はしない。
+  クリックと判定はしない。`<名前>` は `tests/security/` のペイロードのファイル名から `.md` を除いたもの（`README.md` は除く）。
+  知らない名前（打ち間違いや、パスを含む名前）のときは、アプリを起動せずに知っている名前の一覧を出して終了コード 2 で終わる。
 - `tools/isolated-app.ps1`：上の 2 つが読み込む関数。アプリの起動（分けた APPDATA/LOCALAPPDATA と netlog）と、
   残ったアプリの停止、出力先のフォルダの作り直しをする。
 - `tools/check_netlog.py <netlog> [--allow ホスト] [--require ホスト]`：netlog の合否判定。
 - `tools/netlog_hosts.py <netlog>`：netlog の中身をホストごとにまとめる（調査用）。
 - `tools/listener.py <出力ファイル> <秒数>`：127.0.0.1:18440-18459 で TCP を待ち受ける。
 - `tools/tcpwatch.ps1 <出力ファイル> <秒数>`：192.0.2.0/24 への TCP 接続を記録する（管理者権限は不要）。
+  出力ファイルのフォルダがなければ、見張らずに終了コード 2 で終わる（書き込みに失敗したときは止まって 1）。
 
 Python は `py -I` で実行する。
