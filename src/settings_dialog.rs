@@ -689,6 +689,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     };
                     if let Some(c) = chosen {
                         state.bg_color.set(c);
+                        // Unrecorded: fails only for a window that is gone. Never null here:
+                        // a dialog missing a control is not shown (a null HWND would repaint
+                        // every window on the desktop).
                         unsafe {
                             let _ =
                                 windows::Win32::Graphics::Gdi::InvalidateRect(Some(item(hwnd, IDC_SWATCH)), None, true);

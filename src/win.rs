@@ -4,10 +4,10 @@ use windows::Win32::Foundation::{
     COLORREF, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DRAW_TEXT_FORMAT,
-    DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, SelectObject, SetBkColor,
-    SetTextColor,
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DRAW_TEXT_FORMAT, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ,
+    LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject,
+    SetBkColor, SetTextColor,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -469,6 +469,20 @@ pub fn draw_text(hdc: HDC, text: &mut [u16], rc: &mut RECT, format: DRAW_TEXT_FO
     height
 }
 
+/// `BeginPaint`'s DC for `hwnd`, or `None` when it gives none (no display DC available,
+/// or a window that is gone). The caller then draws nothing — on a null DC every drawing
+/// call would fail and be recorded in place of the cause — but still calls `EndPaint`
+/// with `ps`, as every `BeginPaint` needs. Called on every paint, so the failure is
+/// recorded once (`error_once`) as `what`.
+pub fn begin_paint(hwnd: HWND, ps: &mut PAINTSTRUCT, what: &str) -> Option<HDC> {
+    let hdc = unsafe { BeginPaint(hwnd, ps) };
+    if hdc.is_invalid() {
+        error_once("BeginPaint", what, "no DC to paint with; nothing drawn");
+        return None;
+    }
+    Some(hdc)
+}
+
 /// Records the failure of a call made on every paint or layout — `context` the call,
 /// `what` the place it was made for — the first time for that place only. A failure there
 /// tends to repeat on every paint after, and each record is a write to error.log on the UI
@@ -718,6 +732,21 @@ mod tests {
         let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
         assert_eq!(super::client_rect(gone, "some layout"), None);
         assert!(super::reported_once("GetClientRect", "some layout"));
+    }
+
+    /// A paint that gets no DC is `None`, for the caller to draw nothing (rather than
+    /// draw on a null DC and record each drawing call's failure instead of the cause);
+    /// it runs on every paint, so it is recorded once.
+    #[test]
+    fn a_paint_without_a_dc_is_none_and_recorded_once() {
+        use windows::Win32::Graphics::Gdi::{EndPaint, PAINTSTRUCT};
+        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
+        let mut ps = PAINTSTRUCT::default();
+        assert_eq!(super::begin_paint(gone, &mut ps, "some paint"), None);
+        // As the caller must, even when no DC was given. (For a window that is gone it
+        // answers FALSE, whatever the docs say about "always nonzero".)
+        let _ = unsafe { EndPaint(gone, &ps) };
+        assert!(super::reported_once("BeginPaint", "some paint"));
     }
 
     /// Calls that fill in a rectangle or point leave it zeroed when they fail; dropping
