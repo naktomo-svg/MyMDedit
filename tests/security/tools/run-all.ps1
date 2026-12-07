@@ -15,7 +15,8 @@
 # Observation: WebView2 netlog (check_netlog.py), a TCP listener on 127.0.0.1:18440-18459
 # (listener.py), a TCP-table watcher for 192.0.2.0/24 (tcpwatch.ps1), the app's stderr
 # (log::error) and the Downloads folder. Every payload with a positive control fails as
-# "observation broken" when the control does not show, so a blind run never passes; and
+# "observation broken" when the control does not show, so a blind run never passes, as
+# does every payload whose listener or TCP watcher wrote to stderr or ended early; and
 # every click must show it reached the page (the link takes focus) and, where WebView2
 # sees it at all, leave its own record in stderr ($cases below).
 #
@@ -248,6 +249,14 @@ function Get-StderrLineCount([string]$path) {
     } catch { Write-Host "  cannot read ${path}: $_"; return -1 }
 }
 
+# A tool's output on one line for a FAIL: its non-blank lines joined, the middle cut out
+# beyond 300 chars (the start names the first lost line, the end a traceback's exception).
+function Get-Gist([string]$text) {
+    $s = @($text -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' | '
+    if ($s.Length -gt 300) { return $s.Substring(0, 140) + ' ... ' + $s.Substring($s.Length - 160) }
+    return $s
+}
+
 $results = [ordered]@{}
 foreach ($name in $selected) {
     $c = $cases[$name]
@@ -266,9 +275,16 @@ foreach ($name in $selected) {
     $script:stderrPath = "$dir\stderr.txt"
     $listenerLog = "$dir\listener.txt"; $tcpLog = "$dir\tcp.txt"; $netlog = "$dir\netlog.json"
     # Observers outlive the slowest payload (up to $readyCap waiting for links, then the
-    # clicks and the close) and are stopped explicitly below.
-    $listener = Start-Process py -ArgumentList '-I', "$tools\listener.py", $listenerLog, '180' -PassThru -WindowStyle Hidden
-    $watch = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$tools\tcpwatch.ps1", $tcpLog, '180' -PassThru -WindowStyle Hidden
+    # clicks and the close) and are stopped explicitly below. Their stdout and stderr go to
+    # $dir (<name>.out.txt, <name>.err.txt) and are checked there: see "observers" below.
+    $observers = [ordered]@{
+        listener = Start-Process py -ArgumentList '-I', "$tools\listener.py", $listenerLog, '180' -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$dir\listener.out.txt" -RedirectStandardError "$dir\listener.err.txt"
+        tcpwatch = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$tools\tcpwatch.ps1", $tcpLog, '180' -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$dir\tcpwatch.out.txt" -RedirectStandardError "$dir\tcpwatch.err.txt"
+    }
+    # Taking the handle now keeps ExitCode readable once the process has exited.
+    foreach ($p in $observers.Values) { if ($p) { [void]$p.Handle } }
     $before = Get-Process | Select-Object -ExpandProperty Id
     $started = Get-Date
     Start-Sleep -Seconds 2
@@ -322,7 +338,35 @@ foreach ($name in $selected) {
     [void]$app.CloseMainWindow()
     if (-not $app.WaitForExit(15000)) { $app.Kill() }
     Start-Sleep -Seconds 5
-    Stop-Process $listener.Id, $watch.Id -Force -ErrorAction SilentlyContinue
+    # observers: a watcher that failed to record must not let the payload pass on what it
+    # did not see. Either one reports such a failure on stderr, line by line as it happens
+    # (tcpwatch: "lost: <line>" for each line it could not write; listener.py: the
+    # traceback it dies with), and neither writes anything there otherwise — nor do py -I
+    # and pwsh -NoProfile -File themselves. So any stderr fails the payload. One that is
+    # already gone before being stopped watched only part of the payload (tcpwatch refuses
+    # with exit 2 on stdout, listener.py dies on an exception; both stop at 180 s): that
+    # fails too. Stop-Process -Force drops tcpwatch's closing count, which the per-line
+    # stderr already covers.
+    $early = [ordered]@{}
+    foreach ($o in $observers.Keys) {
+        $p = $observers[$o]
+        if (-not $p) { $fail.Add("${o}: not started (observation broken)"); continue }
+        if ($p.HasExited) { $early[$o] = $p.ExitCode } else { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($o in $observers.Keys) {
+        $p = $observers[$o]
+        if (-not $p) { continue }
+        # Until it is gone, its stderr file may still be taking a last line.
+        if (-not $p.WaitForExit(10000)) { $fail.Add("${o}: still running after Stop-Process (observation broken)") }
+        $errText = @(Get-Content -LiteralPath "$dir\$o.err.txt" -ErrorAction SilentlyContinue) -join "`n"
+        $outText = @(Get-Content -LiteralPath "$dir\$o.out.txt" -ErrorAction SilentlyContinue) -join "`n"
+        if ($early.Contains($o)) {
+            $fail.Add("${o}: observation broken: exited before the payload ended (exit $($early[$o])): $(Get-Gist "$outText`n$errText")")
+        } elseif ($errText.Trim()) {
+            $n = @($errText -split '\r?\n' | Where-Object { $_.Trim() }).Count
+            $fail.Add("${o}: observation broken ($n stderr line(s)): $(Get-Gist $errText)")
+        }
+    }
 
     # netlog
     $netArgs = @($netlog) + (@($c.netRequire) | Where-Object { $_ } | ForEach-Object { '--allow', $_, '--require', $_ })
