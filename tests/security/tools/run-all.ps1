@@ -65,6 +65,15 @@ $cases = [ordered]@{
                                  'F3DATA'  = $inRenderer
                                  'F3BLANK' = 'PreviewNavigationBlocked: blocked navigation to about:blank'
                                  'F3TOP'   = 'PreviewNavigationBlocked: blocked navigation to https://f3-top.mymdedit-canary.invalid/' } }
+    # Ways of writing a frame element (case, separators, comrak's HTML block kinds, Markdown
+    # containers, foreign content, templates). shown: each FVnn sits in an attribute of such
+    # a tag, so it is on the page only while the tag is text (see the shown check below).
+    # Nothing is clicked, so any Preview*Blocked record means something tried to load.
+    # For the same reason this payload has no stderr positive control of its own: that the
+    # app's stderr is captured is shown only by the other payloads' click records in a full
+    # run, not when run alone (-Only frame-variants).
+    'frame-variants'    = @{ netRequire = @('ctrl-img'); shown = @(1..34 | ForEach-Object { 'FV{0:d2}' -f $_ })
+                             stderrForbid = @('Preview\w*Blocked') }
     'nav-click'         = @{ clicks = [ordered]@{
                                  'NAVHTTPS'      = 'PreviewNavigationBlocked: blocked navigation to https://nav-https.mymdedit-canary.invalid/'
                                  'NAVMSSETTINGS' = 'PreviewNavigationBlocked: blocked navigation to ms-settings:privacy'
@@ -223,6 +232,26 @@ foreach ($name in $cases.Keys) {
     }
     # Optional links may legitimately be absent, so they get a short wait of their own.
     foreach ($t in @($c.optional)) { if ($t) { [void](Invoke-Click $t (Get-Date) 5000) } }
+    # Text that must be on the page. Put in an attribute of a tag that FETCHING_TAGS must
+    # turn into text, it shows only while that tag is text: an element — a frame included —
+    # never shows its attributes. `winapp ui search` matches a substring, ignoring case, of
+    # both the UIA Name and the AutomationId (an HTML id): `search fV01` finds FV01, and
+    # `search fn-fv` finds the footnote's list item. So no id (nor any other text outside
+    # its own tag) may contain a marker: an id holding `fv01` would pass FV01 with the tag
+    # an element. The canary host in the same tag (fv01.…) is fine, as it is text only
+    # along with the marker. `search`,
+    # not `wait-for`: wait-for reported the footnote's FV19 missing (cause unknown) while
+    # search, on the same page, found it in the footnote's list item and text. Searched again
+    # until $readyBy, as the page may still be handing over its UIA tree; once more at least.
+    foreach ($t in @($c.shown)) {
+        if (-not $t) { continue }
+        do {
+            $s = (winapp ui search $t -w $script:appWindow 2>&1 | Out-String) -replace '\e\[[0-9;]*m', ''
+            $found = $s -match 'Found [1-9]\d* match'
+            if (-not $found) { Start-Sleep -Milliseconds 500 }
+        } while (-not $found -and (Get-Date) -lt $readyBy)
+        if (-not $found) { $fail.Add("${t}: not shown as text: $($s.Trim())") }
+    }
     Start-Sleep -Seconds 4
 
     $launched = Get-Process | Where-Object { $_.Id -notin $before -and $_.ProcessName -in $launchWatch }
@@ -245,7 +274,12 @@ foreach ($name in $cases.Keys) {
     # logged, so nothing routine needs filtering out before the checks below.
     $err = @(Get-Content "$dir\stderr.txt" -ErrorAction SilentlyContinue)
     foreach ($pat in @($c.stderr)) { if ($pat -and -not ($err -match $pat)) { $fail.Add("stderr lacks $pat") } }
+    foreach ($pat in @($c.stderrForbid)) { if ($pat) { foreach ($l in $err -match $pat) { $fail.Add("stderr: $l") } } }
     if ($err -match 'panic|PreviewSecurity|安全確認に失敗') { $fail.Add('preview stopped or panicked') }
+    # No payload may create a frame: FETCHING_TAGS keeps every frame element out of the
+    # page (its outer layer). FrameNavigationStarting still cancels one, but that it was
+    # reached at all means the outer layer let a frame through.
+    foreach ($l in $err -match 'PreviewFrameNavigationBlocked') { $fail.Add("frame created: $l") }
     # Neither a guard-cancelled navigation nor an overtaken render is worth a record (#52):
     # one here means either is logged again, or the page itself failed to load.
     foreach ($l in $err -match 'PreviewNavigationCompleted') { $fail.Add("stderr: $l") }

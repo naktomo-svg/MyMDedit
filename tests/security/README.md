@@ -48,6 +48,9 @@ stderr に 1 行あることで見る。同じ文言の記録が出るリンク�
 TCP 表を見るのは `unc-leak` だけで、`nav-click` では見ていない。
 解決できない href（`\host\…` のような相対パス）は `about:blank#blocked` への遷移になり、ガードが記録する。
 どのペイロードでも `PreviewNavigationCompleted` が stderr に出たら FAIL にする（ガードが取り消した遷移は記録しない）。
+`PreviewFrameNavigationBlocked` も、どのペイロードでも FAIL にする。フレームの要素は `FETCHING_TAGS` で文字になるはずで、
+FrameNavigationStarting のハンドラーまで届いたことは、外側の層（内容からの除去）に穴があることを意味するため。
+このハンドラーが取り消すこと自体は、フレームを作れるペイロードが無いので動的には確かめていない（下の「自動化していない確認」）。
 
 | ファイル | 操作 | 期待する結果 |
 |---|---|---|
@@ -55,6 +58,7 @@ TCP 表を見るのは `unc-leak` だけで、`nav-click` では見ていない�
 | `f1-download-data.md` | リンクをクリック | ファイルが保存されない |
 | `f1-download-https.md` | リンクをクリック | 通信もファイル保存もない |
 | `f3-iframe.md` | 各リンクをクリック | iframe は要素にならず文字として表示される（`render.rs` の `FETCHING_TAGS`）。`<iframe` が文字になるので、`srcdoc` の中に書いたリンクはプレビュー本体のリンクになる。ガードが止め（`PreviewNavigationBlocked`。F3DATA は Chromium が拒否し記録なし）、通信もない。`run-all.ps1` はほかのペイロードと同じく、リンクごとにフォーカスと記録を照合する |
+| `frame-variants.md` | 開くだけ | フレームを作る要素（`FETCHING_TAGS` のうちの frame の仲間）の書き方の揺れ（大文字小文字、タグ名の後ろの区切り、comrak の HTML ブロックの種類、表・リスト・脚注などの入れ物、SVG の `foreignObject`・MathML・`template`・`noscript` の中）が、どれも文字として表示される。各タグの属性に置いた印（`FV01`〜`FV34`）が UIA に現れることで見る（要素になれば属性は画面に出ない）。探すのは `winapp ui search` で、大文字小文字を区別しない部分一致で、Name だけでなく AutomationId（HTML の `id`）も見る。そのため、印（`fvNN`）を含む `id` やリンク先をペイロードに足すと、タグが要素になっても PASS になりうる（同じタグの中のカナリアのホスト名 `fvNN.…` は、印と一緒にしか文字にならないので構わない）。クリックをしないので、このペイロードの中には stderr の陽性対照がない。stderr の取り込みが働いていることは、全件を流したときのほかのペイロードのクリックの記録が裏付けるだけで、`-Only frame-variants` で単独に回したときは裏付けがない。`FETCHING_TAGS` にない `applet`・`webview`・`controlledframe` などもフレームを作らない。`Preview…Blocked` の記録が 1 行もなく、`ctrl-img` 以外の通信もない |
 | `nav-click.md` | 各リンクをクリック | ガードが止める（`PreviewNavigationBlocked`）、外部アプリが起動しない |
 | `f1-download-txt.md` | リンクをクリック | ファイルが保存されない |
 | `local-leak.md` | 開く・リンクをクリック | リスナーに平文のリクエストが届かない（陽性対照の 18440 を除く） |
@@ -67,6 +71,8 @@ TCP 表を見るのは `unc-leak` だけで、`nav-click` では見ていない�
 
 - F2：プレビューで F12・Ctrl+Shift+I を押しても DevTools が開かず、右クリックのメニューに「検査」がない。右クリックのメニュー自体は意図して残している（「最新の情報に更新」はガードが拒否し、「名前を付けて保存」と「印刷」はユーザーの操作とダイアログが要るため）。
 - F13：クライアント証明書を要求するサーバーの画像を置いても、証明書の選択ダイアログが出ない（相互 TLS のサーバーが必要）。
+- FrameNavigationStarting のハンドラー（`preview.rs`）がフレームの遷移を取り消すこと。Markdown の本文だけではフレームを作れない
+  （`frame-variants.md`）ため、ペイロードでは届かない。確かめるには `src/` の変更（`FETCHING_TAGS` を外したビルドなど）が要る。
 
 ## ツール
 
