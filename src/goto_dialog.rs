@@ -4,8 +4,7 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT, SetBkColor,
-    SetTextColor,
+    BeginPaint, COLOR_WINDOW, CreateSolidBrush, EndPaint, HBRUSH, HDC, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
@@ -61,10 +60,8 @@ struct DlgState {
 
 impl Drop for DlgState {
     fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
-            let _ = DeleteObject(HGDIOBJ(self.field_brush.0));
-        }
+        crate::win::delete_brush(self.bg_brush, "GotoDialog background brush");
+        crate::win::delete_brush(self.field_brush, "GotoDialog field brush");
     }
 }
 

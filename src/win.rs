@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DeleteObject, DrawTextW,
-    FW_BOLD, FW_NORMAL, GetMonitorInfoW, HDC, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    FW_BOLD, FW_NORMAL, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow, OUT_DEFAULT_PRECIS, SelectObject,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -362,6 +362,21 @@ impl Drop for OwnedFont {
     }
 }
 
+/// Deletes `brush`, one a window kept for its lifetime (a dialog's background brushes),
+/// and whether it was. Runs once per window, so a failure — a brush still selected into
+/// a DC (leaked) or one already deleted — is recorded every time (`log::error`) as `what`.
+/// A null brush, one that could never be created, has nothing to delete.
+pub fn delete_brush(brush: HBRUSH, what: &str) -> bool {
+    if brush.is_invalid() {
+        return false;
+    }
+    let deleted = unsafe { DeleteObject(HGDIOBJ(brush.0)) }.as_bool();
+    if !deleted {
+        crate::log::error(&format!("DeleteObject {what}"), "brush not deleted (leaked) or already deleted");
+    }
+    deleted
+}
+
 /// `text`, written by the user (a heading, a folder), as menu item text that shows it as
 /// written: `&` doubled (a single one marks the next character as the mnemonic) and every
 /// control character a space (a tab starts the right-hand column). The one place this is
@@ -685,20 +700,6 @@ mod tests {
     #[test]
     fn rectangle_and_point_reads_are_not_discarded() {
         const READS: [&str; 5] = ["GetClientRect", "GetWindowRect", "ClientToScreen", "ScreenToClient", "GetCursorPos"];
-        /// Whether `stmt` (a trimmed line, joined with the next when it ends in `=`) drops
-        /// a read's result.
-        fn discards_read(stmt: &str) -> bool {
-            let dropped = stmt.starts_with("let _ =") || stmt.starts_with("_ =") || stmt.contains(").ok();");
-            dropped && READS.iter().any(|r| stmt.contains(r))
-        }
-        /// The trimmed line `n` of `lines`, with the next appended when it ends in `=`
-        /// (`let _ =` alone on its line is rustfmt's break before a long call).
-        fn statement_at(lines: &[&str], n: usize) -> String {
-            match lines.get(n + 1) {
-                Some(next) if lines[n].ends_with('=') => format!("{} {}", lines[n], next.trim()),
-                _ => lines[n].trim().to_owned(),
-            }
-        }
         // Built from pieces so that these lines do not trip the scan below themselves.
         let ok = [").ok", "();"].concat();
         for caught in [
@@ -708,12 +709,75 @@ mod tests {
             ["GetCursorPos(&mut p", &ok].concat(),
             statement_at(&["let _ =", "ScreenToClient(h, &mut p);"], 0),
         ] {
-            assert!(discards_read(&caught), "not caught: {caught}");
+            assert!(discards_call(&caught, &READS), "not caught: {caught}");
         }
         for checked in ["let Some(rc) = win::client_rect(h, \"x\") else { return };", "GetWindowRect(h, &mut rc)?;"] {
-            assert!(!discards_read(checked), "caught by mistake: {checked}");
+            assert!(!discards_call(checked, &READS), "caught by mistake: {checked}");
         }
+        assert_no_discarded_call(&READS, "a rectangle or point read's error is dropped");
+    }
 
+    /// GDI objects and DCs given back to the system report whether they were: a failure
+    /// is a handle leaked (once per dialog, or once per paint until the process runs out
+    /// of GDI objects), so it must be recorded, not dropped (`log::error`, or
+    /// `win::error_once` on a paint path, as `theme::fill` does).
+    ///
+    /// The same scan as `rectangle_and_point_reads_are_not_discarded`, with its limits:
+    /// a release whose result is dropped as a bare statement (`ReleaseDC(h, dc);`) is not
+    /// caught.
+    #[test]
+    fn gdi_releases_are_not_discarded() {
+        const RELEASES: [&str; 4] = ["DeleteObject", "DeleteDC", "DestroyIcon", "ReleaseDC"];
+        for caught in [
+            "let _ = DeleteObject(HGDIOBJ(b.0));".to_owned(),
+            "let _ = unsafe { DeleteDC(hdc) };".to_owned(),
+            "_ = DestroyIcon(icon);".to_owned(),
+            statement_at(&["let _ =", "ReleaseDC(Some(hwnd), hdc);"], 0),
+        ] {
+            assert!(discards_call(&caught, &RELEASES), "not caught: {caught}");
+        }
+        for checked in ["if !DeleteObject(HGDIOBJ(b.0)).as_bool() {", "if ReleaseDC(Some(hwnd), hdc) == 0 {"] {
+            assert!(!discards_call(checked, &RELEASES), "caught by mistake: {checked}");
+        }
+        assert_no_discarded_call(&RELEASES, "a GDI release's failure is dropped");
+    }
+
+    /// A dialog's brush is deleted; a handle that is no brush is reported as not deleted,
+    /// and a brush never created has nothing to delete. (Not the same brush twice: tests
+    /// run in parallel, and the freed handle could by then name another test's object.)
+    #[test]
+    fn a_brush_is_deleted_or_reported() {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+        let brush = unsafe { CreateSolidBrush(COLORREF(0x00FF_8000)) };
+        assert!(!brush.is_invalid());
+        assert!(super::delete_brush(brush, "test brush"));
+        assert!(!super::delete_brush(HBRUSH(0x7FFF_0000 as *mut _), "test brush"), "no such brush");
+        assert!(!super::delete_brush(HBRUSH::default(), "test brush"));
+    }
+
+    /// Whether `stmt` (a trimmed line, joined with the next when it ends in `=`) drops the
+    /// result of one of `calls`.
+    ///
+    /// Not exhaustive: it catches the typical ways of dropping the result — `let _ =` or
+    /// `_ =` in front (also with the call on the next line), or `.ok();` after it on the
+    /// same line — not every way Rust can discard a value.
+    fn discards_call(stmt: &str, calls: &[&str]) -> bool {
+        let dropped = stmt.starts_with("let _ =") || stmt.starts_with("_ =") || stmt.contains(").ok();");
+        dropped && calls.iter().any(|c| stmt.contains(c))
+    }
+
+    /// The trimmed line `n` of `lines`, with the next appended when it ends in `=`
+    /// (`let _ =` alone on its line is rustfmt's break before a long call).
+    fn statement_at(lines: &[&str], n: usize) -> String {
+        match lines.get(n + 1) {
+            Some(next) if lines[n].ends_with('=') => format!("{} {}", lines[n], next.trim()),
+            _ => lines[n].trim().to_owned(),
+        }
+    }
+
+    /// Fails at the first line under `src/` that drops the result of one of `calls`.
+    fn assert_no_discarded_call(calls: &[&str], what: &str) {
         fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -734,12 +798,7 @@ mod tests {
                 if line.starts_with("//") {
                     continue;
                 }
-                assert!(
-                    !discards_read(&statement_at(&lines, n)),
-                    "{}:{}: a rectangle or point read's error is dropped",
-                    path.display(),
-                    n + 1
-                );
+                assert!(!discards_call(&statement_at(&lines, n), calls), "{}:{}: {what}", path.display(), n + 1);
             }
         }
     }

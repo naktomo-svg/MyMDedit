@@ -4,8 +4,7 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, FrameRect, HBRUSH, HDC, HFONT, HGDIOBJ,
-    PAINTSTRUCT, SetBkColor, SetTextColor,
+    BeginPaint, COLOR_WINDOW, CreateSolidBrush, EndPaint, HBRUSH, HDC, HFONT, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -21,7 +20,7 @@ use crate::dialogs::{
 };
 use crate::log;
 use crate::settings::{AppSettings, Theme, limits};
-use crate::theme::{Palette, erase_background, fill, set_control_theme};
+use crate::theme::{Palette, erase_background, fill, frame, set_control_theme};
 use crate::win::{
     DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, dialog_window_size, message_font,
     scale, send, wide, window_text,
@@ -83,10 +82,8 @@ impl DialogEdits {
 
 impl Drop for DlgState {
     fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
-            let _ = DeleteObject(HGDIOBJ(self.field_brush.0));
-        }
+        crate::win::delete_brush(self.bg_brush, "SettingsDialog background brush");
+        crate::win::delete_brush(self.field_brush, "SettingsDialog field brush");
     }
 }
 
@@ -755,11 +752,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             if dis.CtlID == IDC_SWATCH as u32 {
                 fill(dis.hDC, &dis.rcItem, state.bg_color.get(), "SettingsDialog swatch");
-                unsafe {
-                    let border = CreateSolidBrush(p.swatch_border);
-                    FrameRect(dis.hDC, &dis.rcItem, border);
-                    let _ = DeleteObject(HGDIOBJ(border.0));
-                }
+                frame(dis.hDC, &dis.rcItem, p.swatch_border, "SettingsDialog swatch");
             }
             LRESULT(1)
         }
