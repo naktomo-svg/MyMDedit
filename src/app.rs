@@ -1395,7 +1395,10 @@ impl App {
                 rc.bottom = rc.top;
             }
             drop(font);
-            unsafe { ReleaseDC(Some(ui.hwnd), hdc) };
+            // A DC not given back is leaked on every layout: recorded once, as above.
+            if unsafe { ReleaseDC(Some(ui.hwnd), hdc) } == 0 {
+                win::error_once("ReleaseDC", "error banner measure", "the window DC was not released");
+            }
         }
         (win::height(&rc) + s(24)).max(s(48))
     }
