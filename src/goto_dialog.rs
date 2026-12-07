@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESU
 use windows::Win32::Graphics::Gdi::{BeginPaint, COLOR_WINDOW, EndPaint, HBRUSH, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
@@ -195,13 +195,15 @@ pub fn show(
     }
 
     unsafe {
+        // Answers whether it was visible before, not whether it worked.
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetFocus(Some(edit));
-        send(edit, EM_SETSEL, 0, -1);
     }
+    log::if_err("SetFocus goto dialog", crate::win::set_focus(edit));
+    send(edit, EM_SETSEL, 0, -1);
 
     // ---- modal loop ----
     unsafe {
+        // EnableWindow answers whether the window was disabled before, not whether it worked.
         let _ = EnableWindow(owner, false);
         let mut msg = MSG::default();
         // Set when the loop could not go on: told to the caller rather than passed off as
@@ -220,6 +222,7 @@ pub fn show(
                 }
                 _ => {
                     if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                        // Neither answer is a failure (a WM_CHAR queued; the procedure's answer).
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -227,7 +230,7 @@ pub fn show(
             }
         }
         let _ = EnableWindow(owner, true);
-        let _ = SetActiveWindow(owner);
+        log::if_err("SetActiveWindow goto dialog owner", crate::win::set_active_window(owner));
         crate::log::if_err("DestroyWindow", DestroyWindow(hwnd));
         if let Some(e) = loop_error {
             return Err(e);
@@ -258,6 +261,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 ID_CANCEL => state.done.set(true),
                 IDC_LINE if code == EN_CHANGE => unsafe {
+                    // The previous state, not whether it worked.
                     let _ = EnableWindow(item(hwnd, ID_OK), parsed().is_some());
                 },
                 _ => {}

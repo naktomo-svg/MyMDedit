@@ -9,7 +9,7 @@ use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, UDM_SETBUDDY, UDM_SETPOS32, UDM_SETRANGE32, UDS_ALIGNRIGHT, UDS_ARROWKEYS, UDS_NOTHOUSANDS,
     UDS_SETBUDDYINT,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
@@ -475,6 +475,7 @@ pub fn show(
     let bg_button =
         make(w!("BUTTON"), "色を選択", tab | BS_PUSHBUTTON as u32, 0, IDC_BG_BUTTON, left, y, 100, 28, ui_font);
     unsafe {
+        // Answers whether it was disabled before, not whether it worked.
         let _ = EnableWindow(bg_button, use_bg);
     }
     make(w!("STATIC"), "", SS_OWNERDRAW, 0, IDC_SWATCH, left + 110, y, 28, 28, ui_font);
@@ -560,12 +561,14 @@ pub fn show(
     unsafe {
         let (w, h) = dialog_window_size(state.client.get(), dpi);
         crate::log::if_err("SetWindowPos", SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER));
+        // Answers whether it was visible before, not whether it worked.
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetFocus(Some(theme));
     }
+    log::if_err("SetFocus settings dialog", crate::win::set_focus(theme));
 
     // ---- modal loop ----
     unsafe {
+        // EnableWindow answers whether the window was disabled before, not whether it worked.
         let _ = EnableWindow(owner, false);
         let mut msg = MSG::default();
         // Set when the loop could not go on: told to the caller rather than passed off as
@@ -584,6 +587,7 @@ pub fn show(
                 }
                 _ => {
                     if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                        // Neither answer is a failure (a WM_CHAR queued; the procedure's answer).
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -591,7 +595,7 @@ pub fn show(
             }
         }
         let _ = EnableWindow(owner, true);
-        let _ = SetActiveWindow(owner);
+        log::if_err("SetActiveWindow settings dialog owner", crate::win::set_active_window(owner));
         crate::log::if_err("DestroyWindow", DestroyWindow(hwnd));
         if let Some(e) = loop_error {
             return Err(e);
@@ -622,9 +626,7 @@ fn collect(dlg: HWND, state: &DlgState) -> Result<DialogEdits, FieldError> {
 fn refuse(dlg: HWND, error: &FieldError) {
     crate::win::message_box(Some(dlg), error.message, MB_OK | MB_ICONWARNING);
     let field = item(dlg, error.id);
-    unsafe {
-        let _ = SetFocus(Some(field));
-    }
+    log::if_err("SetFocus settings field", crate::win::set_focus(field));
     if matches!(error.id, IDC_EDITOR_FONT | IDC_PREVIEW_FONT) {
         // A combo box's edit part: (start, end) packed in lparam; -1 is "to the end".
         send(field, CB_SETEDITSEL, 0, 0xFFFF_0000);
@@ -662,6 +664,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 },
                 ID_CANCEL => state.done.set(true),
                 IDC_BG_CHECK => unsafe {
+                    // The previous state, not whether it worked.
                     let _ = EnableWindow(item(hwnd, IDC_BG_BUTTON), checked(hwnd, IDC_BG_CHECK));
                 },
                 IDC_BG_BUTTON => {

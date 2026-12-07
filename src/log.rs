@@ -264,6 +264,7 @@ mod tests {
     #[test]
     fn append_line_creates_and_appends() {
         let dir = std::env::temp_dir().join(format!("mymdedit-log-{}", std::process::id()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("crash.log");
         super::append_line(&path, "one").unwrap();
@@ -289,6 +290,7 @@ mod tests {
     #[test]
     fn error_log_is_capped_like_crash_log() {
         let dir = std::env::temp_dir().join(format!("mymdedit-errlog-{}", std::process::id()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("error.log");
         super::append_line_capped(&path, &super::error_log_line(1, "a"), 16).unwrap();
@@ -321,6 +323,7 @@ mod tests {
     #[test]
     fn error_log_is_opened_once_not_per_line() {
         let dir = std::env::temp_dir().join(format!("mymdedit-log-once-{}", std::process::id()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("error.log");
         let mut log = super::LogFile::new(path.clone(), 1024);
@@ -344,6 +347,7 @@ mod tests {
     #[test]
     fn a_kept_open_log_still_rotates() {
         let dir = std::env::temp_dir().join(format!("mymdedit-log-kept-{}", std::process::id()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("error.log");
         let mut log = super::LogFile::new(path.clone(), 16);
@@ -368,6 +372,7 @@ mod tests {
     #[test]
     fn two_instances_rotating_one_log_lose_nothing() {
         let dir = std::env::temp_dir().join(format!("mymdedit-log-two-{}", std::process::id()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("error.log");
         let mut a = super::LogFile::new(path.clone(), 16);
@@ -393,6 +398,7 @@ mod tests {
     #[test]
     fn a_log_deleted_while_open_is_started_again() {
         let dir = std::env::temp_dir().join(format!("mymdedit-log-deleted-{}", std::process::id()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("error.log");
         let mut log = super::LogFile::new(path.clone(), 1024);
@@ -414,6 +420,7 @@ mod tests {
     #[test]
     fn a_line_is_written_even_when_the_log_cannot_be_rotated() {
         let dir = std::env::temp_dir().join(format!("mymdedit-log-rotate-{}", std::process::id()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("crash.log");
         super::append_line(&path, "one").unwrap();

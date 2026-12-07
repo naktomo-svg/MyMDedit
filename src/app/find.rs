@@ -12,7 +12,6 @@ use windows::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, FINDMSGSTRINGW, FINDREPLACE_FLAGS, FINDREPLACEW, FR_DIALOGTERM, FR_DOWN, FR_FINDNEXT,
     FR_MATCHCASE, FR_REPLACE, FR_REPLACEALL, FR_WHOLEWORD, FindTextW, ReplaceTextW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, MB_ICONINFORMATION, MB_OK, RegisterWindowMessageW};
 use windows::core::PWSTR;
 
@@ -89,9 +88,7 @@ impl App {
         let open = self.find.dialog.get();
         if !open.is_invalid() {
             if self.find.is_replace.get() == replace {
-                unsafe {
-                    let _ = SetFocus(Some(open));
-                }
+                log::if_err("SetFocus find dialog", win::set_focus(open));
                 return;
             }
             unsafe {
