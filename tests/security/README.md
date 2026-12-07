@@ -106,9 +106,9 @@ FrameNavigationStarting のハンドラーまで届いたことは、外側の�
 
 `run-all.ps1` は `listener.py` と `tcpwatch.ps1` の標準出力と標準エラーを、ペイロードごとのフォルダの
 `listener.out.txt`・`listener.err.txt`・`tcpwatch.out.txt`・`tcpwatch.err.txt` に受ける。どちらも正常なら標準エラーに何も出さないので、
-標準エラーに 1 行でもあれば（`tcpwatch.ps1` の書き込みの失敗の `lost:` の行、`listener.py` が待ち受けや書き込みに失敗して出す例外など）、
+標準エラーに 1 バイトでもあれば（空白だけでも。中身はたとえば `tcpwatch.ps1` の書き込みの失敗の `lost:` の行や、`listener.py` が待ち受けや書き込みに失敗して出す例外）、
 そのペイロードを `observation broken` の FAIL にする。ペイロードの終わりを待たずに道具が終わっていたとき
-（`tcpwatch.ps1` の終了コード 2 での拒否、`listener.py` の例外、180 秒の経過）も同じく FAIL にする。
+（`tcpwatch.ps1` の終了コード 2 での拒否、`listener.py` の例外、180 秒の経過）と、これらのファイルがないか読めないときも同じく FAIL にする。
 道具は秒数の前に強制的に止めるため、`tcpwatch.ps1` の終わりの件数の行は出ないが、失敗した行はそのつど標準エラーに出ているので判定には足りる。
 
 Python は `py -I` で実行する。

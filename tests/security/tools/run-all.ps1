@@ -358,13 +358,28 @@ foreach ($name in $selected) {
         if (-not $p) { continue }
         # Until it is gone, its stderr file may still be taking a last line.
         if (-not $p.WaitForExit(10000)) { $fail.Add("${o}: still running after Stop-Process (observation broken)") }
-        $errText = @(Get-Content -LiteralPath "$dir\$o.err.txt" -ErrorAction SilentlyContinue) -join "`n"
-        $outText = @(Get-Content -LiteralPath "$dir\$o.out.txt" -ErrorAction SilentlyContinue) -join "`n"
+        # Missing or unreadable is a failure, not an empty file: a read that gave up quietly
+        # would pass whatever the tool reported.
+        $texts = @{}
+        foreach ($k in 'err', 'out') {
+            $f = "$dir\$o.$k.txt"
+            try {
+                if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw 'not found' }
+                $fs = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite')
+                try { $texts[$k] = [IO.StreamReader]::new($fs).ReadToEnd() } finally { $fs.Dispose() }
+            } catch {
+                $fail.Add("${o}: cannot read ${f}: $_ (observation broken)")
+            }
+        }
+        $errText = [string]$texts['err']; $outText = [string]$texts['out']
         if ($early.Contains($o)) {
             $fail.Add("${o}: observation broken: exited before the payload ended (exit $($early[$o])): $(Get-Gist "$outText`n$errText")")
-        } elseif ($errText.Trim()) {
+        } elseif ($errText.Length) {
+            # Any byte at all, whitespace included; only the summary is trimmed.
             $n = @($errText -split '\r?\n' | Where-Object { $_.Trim() }).Count
-            $fail.Add("${o}: observation broken ($n stderr line(s)): $(Get-Gist $errText)")
+            $gist = Get-Gist $errText
+            if (-not $gist) { $gist = "$($errText.Length) char(s) of whitespace only" }
+            $fail.Add("${o}: observation broken ($n stderr line(s)): $gist")
         }
     }
 
