@@ -13,8 +13,8 @@ use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, GetDC,
-    HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
+    DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, GetDC, HFONT,
+    InvalidateRect, PAINTSTRUCT, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1368,6 +1368,7 @@ impl App {
         self.editor().set_padding(s(16));
         preview::set_bounds(self, preview_rect);
         self.state.borrow_mut().layout = Layout { toolbar, error, divider, preview: preview_rect, footer };
+        // Unrecorded, as in `repaint_chrome`: fails only for a window that is gone.
         unsafe {
             let _ = InvalidateRect(Some(ui.hwnd), None, false);
         }
@@ -1424,7 +1425,12 @@ impl App {
         // Fonts are selected through `win::select_font` (one that cannot be leaves the text
         // in the DC's own font), and every guard is dropped before `EndPaint`.
         let mut ps = PAINTSTRUCT::default();
-        let hdc = unsafe { BeginPaint(ui.hwnd, &mut ps) };
+        let Some(hdc) = win::begin_paint(ui.hwnd, &mut ps, "main window") else {
+            unsafe {
+                let _ = EndPaint(ui.hwnd, &ps);
+            }
+            return;
+        };
         unsafe { SetBkMode(hdc, TRANSPARENT) };
 
         // Toolbar + its bottom border + the separator before the buttons.
@@ -1555,6 +1561,7 @@ impl App {
 
     fn invalidate_footer(&self) {
         let footer = self.state.borrow().layout.footer;
+        // Unrecorded, as in `repaint_chrome`: fails only for a window that is gone.
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd()), Some(&footer), false);
         }
@@ -2511,6 +2518,7 @@ unsafe extern "system" fn button_proc(
                     if let Err(e) = TrackMouseEvent(&mut tme) {
                         win::error_once("TrackMouseEvent", "toolbar hover", e);
                     }
+                    // Unrecorded, as in `repaint_chrome`: fails only for a window that is gone.
                     if !previous.is_invalid() {
                         let _ = InvalidateRect(Some(previous), None, false);
                     }
@@ -2519,6 +2527,7 @@ unsafe extern "system" fn button_proc(
             }
             WM_MOUSELEAVE if app.hovered.get() == hwnd => {
                 app.hovered.set(HWND::default());
+                // Unrecorded, as above.
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
