@@ -13,7 +13,7 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenC
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK,
@@ -85,22 +85,32 @@ pub fn set_user_data(hwnd: HWND, value: isize) -> windows::core::Result<()> {
 /// Gives `hwnd` the keyboard focus. Fails for a window that is gone or not on this
 /// thread; the keys then go elsewhere.
 pub fn set_focus(hwnd: HWND) -> windows::core::Result<()> {
-    window_change(|| unsafe { SetFocus(Some(hwnd)) })
+    window_change(hwnd, || unsafe { SetFocus(Some(hwnd)) }, || unsafe { GetFocus() })
 }
 
 /// Activates `hwnd` (a dialog's owner, as the dialog goes). Fails as `set_focus` does.
 pub fn set_active_window(hwnd: HWND) -> windows::core::Result<()> {
-    window_change(|| unsafe { SetActiveWindow(hwnd) })
+    window_change(hwnd, || unsafe { SetActiveWindow(hwnd) }, || unsafe { GetActiveWindow() })
 }
 
-/// `call`'s answer, the window that had the focus or activation before, is legitimately
-/// none, and the crate reads that null as an `Err`. Only an error code the call set (the
-/// last error, cleared first) is a failure.
-fn window_change(call: impl FnOnce() -> windows::core::Result<HWND>) -> windows::core::Result<()> {
-    unsafe { SetLastError(WIN32_ERROR(0)) };
+/// Whether `call` gave `hwnd` the focus or activation. Its answer, the window that had it
+/// before, is null both on failure and when no window had it — and the crate reads either
+/// as an `Err`. Neither that nor the last error can tell them apart: the window procedures,
+/// IME and hooks the call runs synchronously (WM_KILLFOCUS, WM_ACTIVATE…) can leave an error
+/// behind on success. So a null answer is settled by asking `now` who has it; the last
+/// error then only goes with the failure as a hint.
+fn window_change(
+    hwnd: HWND,
+    call: impl FnOnce() -> windows::core::Result<HWND>,
+    now: impl FnOnce() -> HWND,
+) -> windows::core::Result<()> {
     match call() {
-        Err(e) if e.code().is_err() => Err(e),
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        Err(_) if now() == hwnd => Ok(()),
+        Err(e) => {
+            let code = if e.code().is_err() { e.code() } else { windows::Win32::Foundation::E_FAIL };
+            Err(windows::core::Error::new(code, format!("not moved to the window (last error: {e})")))
+        }
     }
 }
 
@@ -1247,28 +1257,57 @@ mod tests {
         assert!(super::global_free(memory).is_ok());
     }
 
-    /// A focus or activation change fails for a window that is gone; "no window had it
-    /// before", which the crate also reads as an `Err`, is no failure.
+    /// A focus or activation change fails for a window that is gone. A null answer (the
+    /// crate's `Err`) is settled by who has the focus now, whatever the last error says:
+    /// moved there is no failure, even with an error some handler left behind; not moved
+    /// is one, even with no error set.
     #[test]
-    fn a_focus_change_tells_a_failure_from_no_previous_window() {
+    fn a_focus_change_is_settled_by_where_the_focus_went() {
         use super::{set_active_window, set_focus, window_change};
-        use windows::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, SetLastError};
-        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
-        assert!(set_focus(gone).is_err(), "not a window");
-        assert!(set_active_window(gone).is_err(), "not a window");
-        // The crate's Err for a null answer with no error set: no failure.
-        assert!(window_change(|| Err(windows::core::Error::from_thread())).is_ok());
-        // An error left over from before is not the call's own.
-        unsafe { SetLastError(ERROR_INVALID_WINDOW_HANDLE) };
-        assert!(window_change(|| Err(windows::core::Error::from_thread())).is_ok());
-        let failed = window_change(|| {
-            unsafe { SetLastError(ERROR_INVALID_WINDOW_HANDLE) };
-            Err(windows::core::Error::from_thread())
-        });
-        assert!(failed.is_err());
-        // A real call: this test thread has no focus window, so SetFocus(NULL) answers the
-        // null previous focus — no failure.
-        assert!(window_change(|| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(None) }).is_ok());
+        use windows::Win32::Foundation::{E_FAIL, ERROR_INVALID_WINDOW_HANDLE, HWND, SetLastError};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        // A window that was real and is gone.
+        let gone = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { DestroyWindow(gone) }.unwrap();
+        assert!(set_focus(gone).is_err(), "a window that is gone");
+        assert!(set_active_window(gone).is_err(), "a window that is gone");
+
+        let target = HWND(0x1234 as *mut _);
+        let other = HWND(0x5678 as *mut _);
+        let null_answer = |error: Option<windows::Win32::Foundation::WIN32_ERROR>| {
+            move || {
+                unsafe { SetLastError(error.unwrap_or_default()) };
+                Err(windows::core::Error::from_thread())
+            }
+        };
+        // Null answer, focus moved: no failure, with or without a leftover error.
+        assert!(window_change(target, null_answer(None), || target).is_ok());
+        assert!(window_change(target, null_answer(Some(ERROR_INVALID_WINDOW_HANDLE)), || target).is_ok());
+        // Null answer, focus not moved: a failure, with or without an error to go with it.
+        let failed = window_change(target, null_answer(Some(ERROR_INVALID_WINDOW_HANDLE)), || other).unwrap_err();
+        assert_eq!(failed.code(), windows::core::HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0));
+        let failed = window_change(target, null_answer(None), HWND::default).unwrap_err();
+        assert_eq!(failed.code(), E_FAIL);
+        // A previous window answered: the call worked, and nobody is asked.
+        assert!(window_change(target, || Ok(other), || unreachable!()).is_ok());
     }
 
     #[test]
