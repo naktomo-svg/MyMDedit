@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{COLORREF, E_FAIL, ERROR_FILE_NOT_FOUND, HWND, L
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateSolidBrush, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, FillRect,
-    GetWindowDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
+    FrameRect, GetWindowDC, HDC, HFONT, HGDIOBJ, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Registry::{
@@ -324,6 +324,26 @@ pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF, what: &str) {
     }
 }
 
+/// Draws a one-pixel border around `rect` in `color`. Called on every owner-drawn paint,
+/// so its failures are recorded once, like `fill`'s: a border not drawn under `what`, the
+/// place framed; a brush not created or not deleted, being about the process, under the
+/// single key "frame".
+pub fn frame(hdc: HDC, rect: &RECT, color: COLORREF, what: &str) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        if brush.is_invalid() {
+            crate::win::error_once("CreateSolidBrush", "frame", "no brush (out of GDI objects?)");
+            return;
+        }
+        if FrameRect(hdc, rect, brush) == 0 {
+            crate::win::error_once("FrameRect", what, windows::core::Error::from_thread());
+        }
+        if !DeleteObject(HGDIOBJ(brush.0)).as_bool() {
+            crate::win::error_once("DeleteObject", "frame", "brush not deleted (GDI object leaked)");
+        }
+    }
+}
+
 /// Paints `hwnd`'s whole client area with `color`, for its `WM_ERASEBKGND` (`hdc` is
 /// that message's wparam). Runs on every erase, so a failure is recorded once
 /// (`win::error_once`) as `what`. A client area that cannot be read is left unpainted
@@ -562,6 +582,19 @@ mod tests {
         assert!(!crate::win::reported_once("FillRect", "second place"));
         fill(HDC::default(), &rect, COLORREF(0), "second place");
         assert!(crate::win::reported_once("FillRect", "second place"));
+    }
+
+    /// `frame` runs on every owner-drawn paint (the settings dialog's color swatch): a
+    /// border that cannot be drawn is recorded once for its place, like `fill`.
+    #[test]
+    fn a_frame_failure_is_recorded_once_per_place() {
+        // No DC to draw on: FrameRect fails.
+        let rect = RECT { left: 0, top: 0, right: 10, bottom: 10 };
+        frame(HDC::default(), &rect, COLORREF(0), "some swatch");
+        assert!(crate::win::reported_once("FrameRect", "some swatch"));
+        // The brush itself was created and deleted: nothing to record about it.
+        assert!(!crate::win::reported_once("CreateSolidBrush", "frame"));
+        assert!(!crate::win::reported_once("DeleteObject", "frame"));
     }
 
     /// A dialog's background is erased on every repaint: a client area that cannot be read
