@@ -16,7 +16,6 @@ use windows::Win32::UI::Controls::RichEdit::{
     SCF_DEFAULT, SETTEXTEX, ST_DEFAULT, TM_MULTILEVELUNDO, TM_PLAINTEXT,
 };
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SCROLLCARET, EM_SETRECT, EM_SETSEL, EM_UNDO};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWL_STYLE, GetClientRect,
     GetScrollInfo, GetWindowLongPtrW, HMENU, SB_VERT, SCROLLINFO, SIF_ALL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPY,
@@ -249,9 +248,11 @@ impl Editor {
         send(self.0, EM_SCROLLCARET, 0, 0);
     }
 
+    /// Called whenever the main window gets the focus and after most toolbar commands, so
+    /// a failure is recorded once.
     pub fn focus(&self) {
-        unsafe {
-            let _ = SetFocus(Some(self.0));
+        if let Err(e) = crate::win::set_focus(self.0) {
+            crate::win::error_once("SetFocus", "editor", e);
         }
     }
 

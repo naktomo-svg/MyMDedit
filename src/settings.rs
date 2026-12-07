@@ -857,6 +857,7 @@ mod tests {
     fn test_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("mymdedit-settings-{tag}-{}-{}", std::process::id(), unix_seconds()));
+        // A leftover from an earlier run, if any: none is the usual case, and fails.
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1403,6 +1404,7 @@ mod tests {
                 // A wedged instance: holds the mutex past the timeout.
                 let lock = SettingsLock::acquire(&name);
                 held_tx.send(lock.state == LockState::Owned).unwrap();
+                // The signal, or the test gone (its sender dropped): either way, let go.
                 let _ = done_rx.recv();
                 drop(lock);
             })

@@ -25,8 +25,8 @@ use windows::Win32::UI::Controls::{
     TTTOOLINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_CONTROL, VK_MENU, VK_NUMPAD0,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SUBTRACT, VK_TAB,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_CONTROL, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS,
+    VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, HDROP, RemoveWindowSubclass, SetWindowSubclass,
@@ -855,8 +855,9 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
     preview::start(&app, ui.hwnd);
 
     unsafe {
+        // Answers whether it was visible before, not whether it worked.
         let _ = ShowWindow(ui.hwnd, SW_SHOWDEFAULT);
-        let _ = SetFocus(Some(ui.editor));
+        log::if_err("SetFocus editor", win::set_focus(ui.editor));
         // Started minimized, WM_SIZE has already come and gone: ask the window itself.
         app.set_scroll_timer(!IsIconic(ui.hwnd).as_bool());
 
@@ -878,6 +879,8 @@ pub fn run(launch_file: Option<PathBuf>) -> windows::core::Result<()> {
             if TranslateAcceleratorW(ui.hwnd, ui.accel, &msg) != 0 {
                 continue;
             }
+            // Neither answer is a failure: whether a WM_CHAR was queued, and the window
+            // procedure's own answer to the message.
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -948,6 +951,7 @@ fn cursor_pos() -> windows::core::Result<POINT> {
 /// The "can't do that now" answer to a click or a key.
 fn beep() {
     unsafe {
+        // Unrecorded: the beep is the whole answer, and a machine without sound fails it.
         let _ = MessageBeep(MB_OK);
     }
 }
@@ -1857,6 +1861,7 @@ impl App {
 
     fn release_shutdown_block(&self) {
         unsafe {
+            // Also called with no reason set (any save of a changed document), which fails.
             let _ = ShutdownBlockReasonDestroy(self.hwnd());
         }
     }
@@ -2388,6 +2393,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_DESTROY => {
             unsafe {
+                // Fails when it is not running (minimized); the window takes it along anyway.
                 let _ = KillTimer(Some(hwnd), TIMER_SCROLL_SYNC);
             }
             preview::close(&app);

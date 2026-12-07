@@ -13,6 +13,7 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenC
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK,
@@ -79,6 +80,28 @@ pub fn set_user_data(hwnd: HWND, value: isize) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Gives `hwnd` the keyboard focus. Fails for a window that is gone or not on this
+/// thread; the keys then go elsewhere.
+pub fn set_focus(hwnd: HWND) -> windows::core::Result<()> {
+    window_change(|| unsafe { SetFocus(Some(hwnd)) })
+}
+
+/// Activates `hwnd` (a dialog's owner, as the dialog goes). Fails as `set_focus` does.
+pub fn set_active_window(hwnd: HWND) -> windows::core::Result<()> {
+    window_change(|| unsafe { SetActiveWindow(hwnd) })
+}
+
+/// `call`'s answer, the window that had the focus or activation before, is legitimately
+/// none, and the crate reads that null as an `Err`. Only an error code the call set (the
+/// last error, cleared first) is a failure.
+fn window_change(call: impl FnOnce() -> windows::core::Result<HWND>) -> windows::core::Result<()> {
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    match call() {
+        Err(e) if e.code().is_err() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 impl<T> std::ops::Deref for WindowData<T> {
@@ -830,6 +853,30 @@ mod tests {
         assert_no_discarded_call(&RELEASES, "a GDI release's failure is dropped");
     }
 
+    /// Moving the keyboard focus or activation reports whether it was moved: a failure
+    /// leaves the keys going to another window (or none), with nothing on screen saying
+    /// why, so it must be recorded. The crate's `Err` for these also covers "nothing had
+    /// it before", which is no failure: they go through `win::set_focus` /
+    /// `win::set_active_window`, which tell the two apart.
+    ///
+    /// The same scan as `rectangle_and_point_reads_are_not_discarded`, with its limits.
+    #[test]
+    fn focus_and_activation_changes_are_not_discarded() {
+        const CHANGES: [&str; 4] = ["SetFocus", "SetActiveWindow", "set_focus", "set_active_window"];
+        for caught in [
+            "let _ = SetFocus(Some(edit));".to_owned(),
+            "let _ = SetActiveWindow(owner);".to_owned(),
+            "let _ = win::set_focus(edit);".to_owned(),
+            statement_at(&["let _ =", "SetFocus(Some(field));"], 0),
+        ] {
+            assert!(discards_call(&caught, &CHANGES), "not caught: {caught}");
+        }
+        for checked in ["log::if_err(\"SetFocus\", win::set_focus(edit));", "set_focus(hwnd)?;"] {
+            assert!(!discards_call(checked, &CHANGES), "caught by mistake: {checked}");
+        }
+        assert_no_discarded_call(&CHANGES, "a focus or activation change's failure is dropped");
+    }
+
     /// A dialog's brush is deleted; a handle that is no brush is reported as not deleted,
     /// and a brush never created has nothing to delete. (Not the same brush twice: tests
     /// run in parallel, and the freed handle could by then name another test's object.)
@@ -1198,6 +1245,30 @@ mod tests {
         assert!(unsafe { windows::Win32::Foundation::GlobalFree(Some(memory)) }.is_err());
         let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) }.unwrap();
         assert!(super::global_free(memory).is_ok());
+    }
+
+    /// A focus or activation change fails for a window that is gone; "no window had it
+    /// before", which the crate also reads as an `Err`, is no failure.
+    #[test]
+    fn a_focus_change_tells_a_failure_from_no_previous_window() {
+        use super::{set_active_window, set_focus, window_change};
+        use windows::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, SetLastError};
+        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
+        assert!(set_focus(gone).is_err(), "not a window");
+        assert!(set_active_window(gone).is_err(), "not a window");
+        // The crate's Err for a null answer with no error set: no failure.
+        assert!(window_change(|| Err(windows::core::Error::from_thread())).is_ok());
+        // An error left over from before is not the call's own.
+        unsafe { SetLastError(ERROR_INVALID_WINDOW_HANDLE) };
+        assert!(window_change(|| Err(windows::core::Error::from_thread())).is_ok());
+        let failed = window_change(|| {
+            unsafe { SetLastError(ERROR_INVALID_WINDOW_HANDLE) };
+            Err(windows::core::Error::from_thread())
+        });
+        assert!(failed.is_err());
+        // A real call: this test thread has no focus window, so SetFocus(NULL) answers the
+        // null previous focus — no failure.
+        assert!(window_change(|| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(None) }).is_ok());
     }
 
     #[test]

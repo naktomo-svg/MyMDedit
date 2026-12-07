@@ -446,6 +446,7 @@ fn family_face(name: &str) -> Option<String> {
             log::error("family_face", "GetDC failed");
             return None;
         }
+        // Answers the callback's last return, not whether it worked: `found` tells.
         EnumFontFamiliesExW(hdc, &lf, Some(first_face_proc), LPARAM(&mut found as *mut _ as isize), 0);
         // Asked when the editor's font is applied, not on every paint: recorded every time,
         // as the GetDC failure above is.
@@ -466,6 +467,7 @@ pub fn installed_fonts() -> Vec<String> {
             return names;
         }
         let lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+        // Answers the callback's last return, not whether it worked: an empty list tells.
         EnumFontFamiliesExW(hdc, &lf, Some(font_proc), LPARAM(&mut names as *mut _ as isize), 0);
         // Once at startup.
         if ReleaseDC(None, hdc) == 0 {
