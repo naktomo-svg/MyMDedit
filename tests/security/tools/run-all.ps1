@@ -1,4 +1,4 @@
-param([string[]]$Only)
+﻿param([string[]]$Only)
 # Opens every payload in tests/security in the debug build, does the clicks, and checks
 # the outcome — one PASS/FAIL line per payload, exit code 1 on any failure.
 #
@@ -29,6 +29,47 @@ param([string[]]$Only)
 # %TEMP%\mymdedit-security-out is fixed, and the clicks are real mouse input. Nor open a
 # payload in any other MyMDedit meanwhile: the listener and the TCP watcher see the whole
 # machine, so another process's traffic could satisfy a positive control.
+#
+# Needs PowerShell 7 (pwsh). Windows PowerShell 5.1 is refused before anything starts,
+# with exit 2. That refusal is a statement, so 5.1 must be able to parse this file:
+# every script here starts with a UTF-8 BOM (without one, 5.1 reads it in the ANSI code
+# page and the Japanese text below broke the parse) and holds nothing 5.1 cannot parse.
+# A parse error, like a `#Requires -Version 7` refusal, sets no exit code: the run ended
+# with $LASTEXITCODE 0 for `powershell -Command "...; exit $LASTEXITCODE"` and inside a
+# 5.1 session. Both conditions are checked below for every script in this folder.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Host "run-all.ps1 needs PowerShell 7 (pwsh); this is Windows PowerShell $($PSVersionTable.PSVersion). Nothing run."
+    exit 2
+}
+# So that the refusals above (and in run-payload.ps1, tcpwatch.ps1) keep working: each
+# script with a non-ASCII byte has the BOM, and 5.1's parser finds no error in any of
+# them. 5.1 is found at its fixed place, not on PATH (a PATH without it skipped the parse
+# check silently); the parse check is skipped, with a line saying so, only where 5.1 is
+# not installed, as nothing can then run them in 5.1 by mistake.
+$toolScripts = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter *.ps1 -File | ForEach-Object FullName)
+$ps51Broken = @(foreach ($f in $toolScripts) {
+        $b = [IO.File]::ReadAllBytes($f)
+        $bom = $b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF
+        if (-not $bom -and @($b | Where-Object { $_ -ge 0x80 }).Count) { "$(Split-Path -Leaf $f): non-ASCII without a UTF-8 BOM" }
+    })
+$ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) {
+    Write-Host "Windows PowerShell 5.1 not found at ${ps51}: its parse check of the tools is skipped."
+} else {
+    $ps51Broken += @(& $ps51 -NoProfile -NonInteractive -Command {
+            foreach ($f in $args) {
+                $e = $null
+                [void][Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$e)
+                foreach ($x in $e) { "$(Split-Path -Leaf $f) line $($x.Extent.StartLineNumber): Windows PowerShell 5.1 cannot parse it ($($x.ErrorId))" }
+            }
+        } -args $toolScripts)
+    if ($LASTEXITCODE -ne 0) { $ps51Broken += "the Windows PowerShell 5.1 parse check itself failed (exit $LASTEXITCODE)" }
+}
+if ($ps51Broken.Count) {
+    Write-Host "The tools would no longer refuse Windows PowerShell 5.1. Nothing run."
+    $ps51Broken | ForEach-Object { Write-Host "  $_" }
+    exit 2
+}
 
 $repo = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $exe = "$repo\target\debug\MyMDedit.exe"

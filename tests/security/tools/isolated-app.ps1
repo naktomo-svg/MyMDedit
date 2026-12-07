@@ -1,6 +1,7 @@
-# Dot-sourced by run-all.ps1 and run-payload.ps1: start and stop the app under test
+﻿# Dot-sourced by run-all.ps1 and run-payload.ps1: start and stop the app under test
 # without touching any other MyMDedit (the user's own, or another worktree's) or the
-# user's settings and WebView2 profile.
+# user's settings and WebView2 profile. It only defines functions; its callers refuse
+# Windows PowerShell 5.1 before dot-sourcing it (see run-all.ps1, also for its UTF-8 BOM).
 
 # The msedgewebview2 processes whose user data folder is under $Root (a full path; the
 # tools' profiles live only there).
