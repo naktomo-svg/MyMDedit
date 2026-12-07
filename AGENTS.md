@@ -25,7 +25,7 @@ Formatting is `rustfmt.toml` at the root: `max_width = 120` and `use_small_heuri
 
 Fuzzing needs the nightly toolchain, `cargo install cargo-fuzz`, and the MSVC ASan runtime directory (`…\VC\Tools\MSVC\<ver>\bin\Hostx64\x64`, holding `clang_rt.asan_dynamic-x86_64.dll`) on `PATH`; `-s none` does not link on MSVC. `cd fuzz; cargo +nightly test --lib` checks that the fuzz checkers catch what they guard against.
 
-Run `run-all.ps1` with `pwsh` (PowerShell 7), from a shell or as `pwsh -File …`: Windows PowerShell 5.1 (`powershell.exe`) reads the BOM-less UTF-8 script in the ANSI code page, fails to parse it, and still exits 0 with no payload run.
+Run `run-all.ps1` with `pwsh` (PowerShell 7), from a shell or as `pwsh -File …`: Windows PowerShell 5.1 (`powershell.exe`) reads the BOM-less UTF-8 script in the ANSI code page and fails to parse it, so no payload runs. `powershell.exe -File …` and `-Command "& …"` then exit 1, but the failure leaves `$LASTEXITCODE` as it was (unset, or the previous native command's code) and only `$?` says false — so in a 5.1 session, or as `-Command "…; exit $LASTEXITCODE"`, it can end in 0 as if every payload passed.
 
 **This section is the only place this repo's tooling state is asserted.** Skills under `.claude/skills/` refer to "the commands AGENTS.md lists" rather than naming them, so adding a tool means editing here and nowhere else.
 
