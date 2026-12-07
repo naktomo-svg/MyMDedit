@@ -14,16 +14,20 @@ param([string[]]$Only)
 # Needs: `cargo build` done, `winapp` and `py` on PATH, an unlocked desktop (the clicks
 # are real mouse input). Takes about 6 minutes.
 #
-# Never run two of these at once, nor alongside any MyMDedit you care about: every
-# payload starts by force-stopping every MyMDedit process on the machine (not just this
-# checkout's), and the output folder %TEMP%\mymdedit-security-out is fixed, so two runs
-# (e.g. from two worktrees) kill each other's app and overwrite each other's logs.
+# Other MyMDedit processes (the user's own, another worktree's) may keep running: the
+# only ones stopped are what these tools left behind (run-payload.ps1's app, or an
+# interrupted run-all.ps1's; see Reset-PayloadDir), and winapp targets the launched
+# app's own window. Still never run two of these at once: the output folder
+# %TEMP%\mymdedit-security-out is fixed, and the clicks are real mouse input. Nor open a
+# payload in any other MyMDedit meanwhile: the listener and the TCP watcher see the whole
+# machine, so another process's traffic could satisfy a positive control.
 
 $repo = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $exe = "$repo\target\debug\MyMDedit.exe"
 $tools = $PSScriptRoot
 $outRoot = Join-Path $env:TEMP "mymdedit-security-out"
 if (-not (Test-Path $exe)) { throw "build first: cargo build" }
+. "$tools\isolated-app.ps1"
 
 # clicks: link text -> the stderr record its click must leave (a click that cannot be made
 # is a failure: an unclicked link passes vacuously). Every click must also leave the link
@@ -106,8 +110,8 @@ Add-Type -Namespace SecTest -Name Win -MemberDefinition @'
 # and the next mouse click only closes that mode — winapp still reports the click, but the
 # page never sees it (f1-download-data then logged no PreviewDownloadBlocked).
 function Set-AppForeground {
-    $h = (Get-Process MyMDedit -ErrorAction SilentlyContinue | Select-Object -First 1).MainWindowHandle
-    if (-not $h) { return }
+    $h = [IntPtr]$script:appWindow
+    if (-not $script:appWindow) { return }
     if ([SecTest.Win]::GetForegroundWindow() -ne $h) {
         [SecTest.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
         [SecTest.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
@@ -130,21 +134,21 @@ function Set-AppForeground {
 # a link on a mouse click and on UIA Invoke alike, and only if the page got it.
 function Invoke-Click([string]$text, [datetime]$deadline, [int]$minWaitMs = 1000) {
     $waitMs = [math]::Max($minWaitMs, [int]($deadline - (Get-Date)).TotalMilliseconds)
-    $w = winapp ui wait-for $text -a MyMDedit -t $waitMs 2>&1 | Out-String
+    $w = winapp ui wait-for $text -w $script:appWindow -t $waitMs 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { Write-Host "  $text not in the UIA tree after $waitMs ms: $($w.Trim())" }
     Set-AppForeground
-    winapp ui focus 300 -a MyMDedit 2>&1 | Out-Null
-    winapp ui scroll-into-view $text -a MyMDedit 2>&1 | Out-Null
+    winapp ui focus 300 -w $script:appWindow 2>&1 | Out-Null
+    winapp ui scroll-into-view $text -w $script:appWindow 2>&1 | Out-Null
     Start-Sleep -Milliseconds 500
     $focusBefore = Get-LinkFocus $text
     $script:clickMark = Get-StderrLineCount $script:stderrPath
-    $r = winapp ui click $text -a MyMDedit 2>&1 | Out-String
+    $r = winapp ui click $text -w $script:appWindow 2>&1 | Out-String
     # Matched on text: the ✅ winapp prints is mangled when the console is not UTF-8.
     $ok = $r -match '\bclick on \S+ at \('
     if (-not $ok -and $r -match 'not in the foreground') {
         # Locked screen or foreground lock: UIA Invoke still clicks the link (the page
         # sees a click), just not through the mouse.
-        $ok = (winapp ui invoke $text -a MyMDedit 2>&1 | Out-String) -match 'Invoked'
+        $ok = (winapp ui invoke $text -w $script:appWindow 2>&1 | Out-String) -match 'Invoked'
         if ($ok) { $script:invoked.Add($text) }
     }
     Start-Sleep -Seconds 3
@@ -157,7 +161,7 @@ function Invoke-Click([string]$text, [datetime]$deadline, [int]$minWaitMs = 1000
 
 # The link's UIA HasKeyboardFocus as winapp prints it: 'True', 'False', or what went wrong.
 function Get-LinkFocus([string]$text) {
-    $p = winapp ui get-property $text -a MyMDedit -p HasKeyboardFocus -q 2>&1 | Out-String
+    $p = winapp ui get-property $text -w $script:appWindow -p HasKeyboardFocus -q 2>&1 | Out-String
     if ($p -match 'HasKeyboardFocus:\s*(True|False)') { return $Matches[1] }
     return $p.Trim()
 }
@@ -180,10 +184,14 @@ foreach ($name in $cases.Keys) {
     $fail = [System.Collections.Generic.List[string]]::new()
     $script:invoked = [System.Collections.Generic.List[string]]::new()
     $dir = Join-Path $outRoot $name
-    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-    New-Item -ItemType Directory -Force "$dir\Roaming", "$dir\Local" | Out-Null
-    Get-Process MyMDedit -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Seconds 2
+    # A leftover that cannot be cleared would share its profile and browser process with
+    # the new app (no netlog of its own): the payload fails unlaunched.
+    $why = Reset-PayloadDir $exe $repo $outRoot $dir
+    if ($why) {
+        $results[$name] = "FAIL: cleanup failed (observation broken): $why"
+        Write-Host "$name : $($results[$name])"
+        continue
+    }
 
     $script:stderrPath = "$dir\stderr.txt"
     $listenerLog = "$dir\listener.txt"; $tcpLog = "$dir\tcp.txt"; $netlog = "$dir\netlog.json"
@@ -195,16 +203,12 @@ foreach ($name in $cases.Keys) {
     $started = Get-Date
     Start-Sleep -Seconds 2
 
-    # Only the app gets the isolated profile: py and winapp keep their state under
-    # LOCALAPPDATA too, and break (or reinstall themselves) when it moves.
-    $saved = $env:APPDATA, $env:LOCALAPPDATA
-    $env:APPDATA = "$dir\Roaming"; $env:LOCALAPPDATA = "$dir\Local"
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--log-net-log=`"$netlog`" --net-log-capture-mode=Everything"
-    $app = Start-Process $exe -ArgumentList "`"$repo\tests\security\$name.md`"" -PassThru `
-        -RedirectStandardError "$dir\stderr.txt" -RedirectStandardOutput "$dir\stdout.txt"
-    $env:APPDATA, $env:LOCALAPPDATA = $saved
-    Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+    # Only the app gets the isolated profile (see Start-IsolatedApp).
+    $app = Start-IsolatedApp $exe "$repo\tests\security\$name.md" $dir $netlog
     $readyBy = (Get-Date).AddSeconds($readyCap)
+    # Every winapp call and the foreground switch target this window, never "MyMDedit".
+    $script:appWindow = Get-AppWindow $app $readyBy
+    if (-not $script:appWindow) { $fail.Add('no main window (observation broken)') }
     # Time for what opening alone loads (or leaks) before anything is clicked.
     Start-Sleep -Seconds 8
 
