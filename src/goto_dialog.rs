@@ -3,9 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, CreateSolidBrush, EndPaint, HBRUSH, HDC, PAINTSTRUCT, SetBkColor, SetTextColor,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, COLOR_WINDOW, EndPaint, HBRUSH, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
@@ -15,8 +13,8 @@ use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 use crate::log;
 use crate::theme::{Palette, erase_background, set_control_theme};
 use crate::win::{
-    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, dialog_window_size, message_font,
-    scale, send, window_text,
+    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, ctl_color, dialog_brush,
+    dialog_window_size, message_font, scale, send, window_text,
 };
 
 const IDC_LINE: i32 = 10;
@@ -81,8 +79,8 @@ pub fn show(
         line_count,
         done: Cell::new(false),
         result: RefCell::new(None),
-        bg_brush: unsafe { CreateSolidBrush(palette.window_bg) },
-        field_brush: unsafe { CreateSolidBrush(palette.editor_bg) },
+        bg_brush: dialog_brush(palette.window_bg, "GotoDialog background brush"),
+        field_brush: dialog_brush(palette.editor_bg, "GotoDialog field brush"),
         layout: RefCell::new(Vec::new()),
         font: RefCell::new(None),
     });
@@ -295,18 +293,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             erase_background(hwnd, HDC(wparam.0 as *mut _), p.window_bg, "GotoDialog background");
             LRESULT(1)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
-            let hdc = HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, p.text);
-            SetBkColor(hdc, p.window_bg);
-            LRESULT(state.bg_brush.0 as isize)
-        },
-        WM_CTLCOLOREDIT => unsafe {
-            let hdc = HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, p.editor_text);
-            SetBkColor(hdc, p.editor_bg);
-            LRESULT(state.field_brush.0 as isize)
-        },
+        // A brush that could not be created leaves the control to DefWindowProc's colors.
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => ctl_color(HDC(wparam.0 as *mut _), p.text, p.window_bg, state.bg_brush)
+            .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
+        WM_CTLCOLOREDIT => ctl_color(HDC(wparam.0 as *mut _), p.editor_text, p.editor_bg, state.field_brush)
+            .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
         WM_PAINT => unsafe {
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(hwnd, &mut ps);

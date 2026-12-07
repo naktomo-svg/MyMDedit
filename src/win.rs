@@ -1,12 +1,13 @@
 //! Small Win32 helpers shared by the windows of this app.
 
 use windows::Win32::Foundation::{
-    COLORREF, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM,
+    COLORREF, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DeleteObject, DrawTextW,
-    FW_BOLD, FW_NORMAL, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, OUT_DEFAULT_PRECIS, SelectObject,
+    CLEARTYPE_QUALITY, CreateFontIndirectW, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DRAW_TEXT_FORMAT,
+    DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, SelectObject, SetBkColor,
+    SetTextColor,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -377,6 +378,35 @@ pub fn delete_brush(brush: HBRUSH, what: &str) -> bool {
     deleted
 }
 
+/// A solid brush of `color` for a window to keep for its lifetime (a dialog's background
+/// brushes, deleted with `delete_brush`), or null when it cannot be created — the process
+/// out of GDI objects. Made once per dialog opened, so a failure is recorded every time
+/// (`log::error`) as `what`. A null brush is never handed to a control (`ctl_color`), and
+/// `delete_brush` has nothing to delete for it.
+pub fn dialog_brush(color: COLORREF, what: &str) -> HBRUSH {
+    let brush = unsafe { CreateSolidBrush(color) };
+    if brush.is_invalid() {
+        crate::log::error(&format!("CreateSolidBrush {what}"), "no brush (out of GDI objects?); system colors used");
+    }
+    brush
+}
+
+/// The answer to a `WM_CTLCOLOR*` message: `hdc` (its wparam) given `text` on `bg`, and
+/// `brush` for the control to paint the rest with. `None` for a null `brush` (one
+/// `dialog_brush` could not create), with the DC untouched: the message then goes to
+/// DefWindowProc and the control is drawn in the system colors throughout, rather than in
+/// the palette's text on whatever a null brush leaves (light on light in dark mode).
+pub fn ctl_color(hdc: HDC, text: COLORREF, bg: COLORREF, brush: HBRUSH) -> Option<LRESULT> {
+    if brush.is_invalid() {
+        return None;
+    }
+    unsafe {
+        SetTextColor(hdc, text);
+        SetBkColor(hdc, bg);
+    }
+    Some(LRESULT(brush.0 as isize))
+}
+
 /// `text`, written by the user (a heading, a folder), as menu item text that shows it as
 /// written: `&` doubled (a single one marks the next character as the mnemonic) and every
 /// control character a space (a tab starts the right-hand column). The one place this is
@@ -694,9 +724,8 @@ mod tests {
     /// their error lays out, paints or opens a menu at the screen's corner. Their result
     /// must be checked (`win::client_rect`, `popup_origin`, `?`).
     ///
-    /// Not exhaustive: it catches the typical ways of dropping the result — `let _ =` or
-    /// `_ =` in front (also with the call on the next line), or `.ok();` after it on the
-    /// same line — not every way Rust can discard a value.
+    /// Not exhaustive: it catches the typical ways of dropping the result (see
+    /// `discards_call`), not every way Rust can discard a value.
     #[test]
     fn rectangle_and_point_reads_are_not_discarded() {
         const READS: [&str; 5] = ["GetClientRect", "GetWindowRect", "ClientToScreen", "ScreenToClient", "GetCursorPos"];
@@ -722,9 +751,9 @@ mod tests {
     /// of GDI objects), so it must be recorded, not dropped (`log::error`, or
     /// `win::error_once` on a paint path, as `theme::fill` does).
     ///
-    /// The same scan as `rectangle_and_point_reads_are_not_discarded`, with its limits:
-    /// a release whose result is dropped as a bare statement (`ReleaseDC(h, dc);`) is not
-    /// caught.
+    /// The same scan as `rectangle_and_point_reads_are_not_discarded`, with its limits.
+    /// Unlike a `Result`, which the compiler warns about, an `i32` or `BOOL` answer can also
+    /// be dropped as a bare statement (`ReleaseDC(h, dc);`), which is caught too.
     #[test]
     fn gdi_releases_are_not_discarded() {
         const RELEASES: [&str; 4] = ["DeleteObject", "DeleteDC", "DestroyIcon", "ReleaseDC"];
@@ -733,10 +762,40 @@ mod tests {
             "let _ = unsafe { DeleteDC(hdc) };".to_owned(),
             "_ = DestroyIcon(icon);".to_owned(),
             statement_at(&["let _ =", "ReleaseDC(Some(hwnd), hdc);"], 0),
+            "ReleaseDC(None, hdc);".to_owned(),
+            "unsafe { ReleaseDC(Some(ui.hwnd), hdc) };".to_owned(),
+            "DeleteObject(HGDIOBJ(b.0));".to_owned(),
+            "ReleaseDC(None, hdc); // trailing comment".to_owned(),
+            "unsafe { ReleaseDC(None, hdc) }; // c".to_owned(),
+            "ReleaseDC(None, hdc); // a \"quoted\" note".to_owned(),
+            "Gdi::ReleaseDC(None, hdc);".to_owned(),
+            "windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc);".to_owned(),
+            "unsafe { Gdi::ReleaseDC(None, hdc) } ;".to_owned(),
+            "ReleaseDC(None, hdc) ;".to_owned(),
+            // `//` or `)` inside a string is not a comment or the call's end.
+            "DeleteObject(obj(\"a)//b\"));".to_owned(),
+            "DeleteObject(obj(\"a\\\"//b\"));".to_owned(),
         ] {
             assert!(discards_call(&caught, &RELEASES), "not caught: {caught}");
         }
-        for checked in ["if !DeleteObject(HGDIOBJ(b.0)).as_bool() {", "if ReleaseDC(Some(hwnd), hdc) == 0 {"] {
+        for checked in [
+            "if !DeleteObject(HGDIOBJ(b.0)).as_bool() {",
+            "if ReleaseDC(Some(hwnd), hdc) == 0 {",
+            "let released = unsafe { ReleaseDC(None, hdc) };",
+            "unsafe { ReleaseDC(None, hdc) } != 0",
+            "DeleteObject(HGDIOBJ(b.0)).as_bool()",
+            "assert!(DeleteObject(HGDIOBJ(b.0)).as_bool());",
+            "DeleteDC(hdc).ok()?;",
+            "crate::win::error_once(\"ReleaseDC\", \"x\", \"not released\");",
+            "MyReleaseDC(None, hdc);",
+            "ReleaseDCs(None, hdc);",
+            "Gdi::MyReleaseDC(None, hdc);",
+            "dc.ReleaseDC(None, hdc);",
+            "unsafe { ReleaseDC(None, hdc) } != 0 // released",
+            "if ReleaseDC(None, hdc) == 0 { // not released",
+            "ReleaseDC(None, hdc) // the block's value; then a ;",
+            "let s = \"ReleaseDC(None, hdc);\";",
+        ] {
             assert!(!discards_call(checked, &RELEASES), "caught by mistake: {checked}");
         }
         assert_no_discarded_call(&RELEASES, "a GDI release's failure is dropped");
@@ -756,15 +815,104 @@ mod tests {
         assert!(!super::delete_brush(HBRUSH::default(), "test brush"));
     }
 
+    /// A dialog's brush is created in the color asked for; failing that, it is null.
+    #[test]
+    fn a_dialog_brush_is_created_in_its_color() {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Gdi::{GetObjectW, HGDIOBJ, LOGBRUSH};
+        let brush = super::dialog_brush(COLORREF(0x0012_3456), "test brush");
+        assert!(!brush.is_invalid());
+        let mut lb = LOGBRUSH::default();
+        let read = unsafe { GetObjectW(HGDIOBJ(brush.0), size_of::<LOGBRUSH>() as i32, Some(&raw mut lb as *mut _)) };
+        assert!(read > 0);
+        assert_eq!(lb.lbColor, COLORREF(0x0012_3456));
+        assert!(super::delete_brush(brush, "test brush"));
+    }
+
+    /// A control is given its colors only together with a brush to paint the rest with. A
+    /// null brush (one that could not be created) leaves the DC as it was and answers
+    /// `None`, for the message to go to DefWindowProc: the palette's text on whatever a null
+    /// brush paints could be unreadable (light on light).
+    #[test]
+    fn a_control_gets_its_colors_only_with_a_brush() {
+        use windows::Win32::Foundation::{COLORREF, LRESULT};
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetBkColor, GetTextColor, HBRUSH};
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        assert!(!hdc.is_invalid());
+        let (text, bg) = (COLORREF(0x00F0_F0F0), COLORREF(0x0020_2020));
+        let before = unsafe { (GetTextColor(hdc), GetBkColor(hdc)) };
+        assert_eq!(super::ctl_color(hdc, text, bg, HBRUSH::default()), None);
+        assert_eq!(unsafe { (GetTextColor(hdc), GetBkColor(hdc)) }, before, "the DC is untouched");
+        let brush = super::dialog_brush(bg, "test brush");
+        assert_eq!(super::ctl_color(hdc, text, bg, brush), Some(LRESULT(brush.0 as isize)));
+        assert_eq!(unsafe { (GetTextColor(hdc), GetBkColor(hdc)) }, (text, bg));
+        assert!(super::delete_brush(brush, "test brush"));
+        assert!(unsafe { DeleteDC(hdc) }.as_bool());
+    }
+
     /// Whether `stmt` (a trimmed line, joined with the next when it ends in `=`) drops the
     /// result of one of `calls`.
     ///
     /// Not exhaustive: it catches the typical ways of dropping the result — `let _ =` or
-    /// `_ =` in front (also with the call on the next line), or `.ok();` after it on the
-    /// same line — not every way Rust can discard a value.
+    /// `_ =` in front (also with the call on the next line), `.ok();` after it on the
+    /// same line, or the call and nothing else as a statement on one line (`Call(…);`, also
+    /// `unsafe { Call(…) };`, with a path in front (`Gdi::Call`), spaces before the `;` or a
+    /// `//` comment after it) — not every way Rust can discard a value. Missed: a bare call
+    /// that rustfmt splits over several lines; one with a method after it
+    /// (`Call(…).as_bool();`), as the method may be the check (`.unwrap()`, `?`); one after a
+    /// `/* */` comment or another statement on the same line; and one whose arguments hold a
+    /// raw string or a char literal of `"`, `(` or `)`, which the lexing here does not know.
     fn discards_call(stmt: &str, calls: &[&str]) -> bool {
         let dropped = stmt.starts_with("let _ =") || stmt.starts_with("_ =") || stmt.contains(").ok();");
-        dropped && calls.iter().any(|c| stmt.contains(c))
+        calls.iter().any(|c| (dropped && stmt.contains(c)) || is_bare_call(stmt, c))
+    }
+
+    /// Whether `stmt` is `call(…);` or `unsafe { call(…) };` and nothing more, the call
+    /// optionally with a path (`Gdi::call`), spaces allowed before `}` and `;`, and a
+    /// trailing `//` comment ignored.
+    fn is_bare_call(stmt: &str, call: &str) -> bool {
+        let (inner, end) = match stmt.strip_prefix("unsafe {") {
+            Some(inner) => (inner.trim_start(), "};"),
+            None => (stmt, ";"),
+        };
+        let Some(open) = inner.find('(') else {
+            return false;
+        };
+        let name = &inner[..open];
+        let path_ok = |p: &str| p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+        let named = name == call || name.strip_suffix(call).is_some_and(|p| p.ends_with("::") && path_ok(p));
+        if !named {
+            return false;
+        }
+        // Past the parenthesis that closes the call's own (parentheses in strings do not
+        // count), up to a `//` comment outside a string.
+        let rest = &inner[open + 1..];
+        let mut depth = 1;
+        let mut in_string = false;
+        let mut chars = rest.char_indices().peekable();
+        let mut after = None;
+        while let Some((i, ch)) = chars.next() {
+            match (in_string, ch) {
+                (true, '\\') => {
+                    chars.next();
+                }
+                (_, '"') => in_string = !in_string,
+                (false, '(') => depth += 1,
+                (false, ')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        after = Some(&rest[i + 1..]);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(after) = after else {
+            return false;
+        };
+        let code = after.find("//").map_or(after, |c| &after[..c]);
+        code.chars().filter(|c| !c.is_whitespace()).eq(end.chars())
     }
 
     /// The trimmed line `n` of `lines`, with the next appended when it ends in `=`

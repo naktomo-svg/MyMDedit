@@ -447,7 +447,11 @@ fn family_face(name: &str) -> Option<String> {
             return None;
         }
         EnumFontFamiliesExW(hdc, &lf, Some(first_face_proc), LPARAM(&mut found as *mut _ as isize), 0);
-        ReleaseDC(None, hdc);
+        // Asked when the editor's font is applied, not on every paint: recorded every time,
+        // as the GetDC failure above is.
+        if ReleaseDC(None, hdc) == 0 {
+            log::error("family_face", "the screen DC was not released");
+        }
     }
     found
 }
@@ -463,7 +467,10 @@ pub fn installed_fonts() -> Vec<String> {
         }
         let lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
         EnumFontFamiliesExW(hdc, &lf, Some(font_proc), LPARAM(&mut names as *mut _ as isize), 0);
-        ReleaseDC(None, hdc);
+        // Once at startup.
+        if ReleaseDC(None, hdc) == 0 {
+            log::error("installed_fonts", "the screen DC was not released");
+        }
     }
     // There is always at least one font installed: empty means the enumeration failed,
     // which shows up as the icon font falling back and a two-entry font list.

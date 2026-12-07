@@ -3,9 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, CreateSolidBrush, EndPaint, HBRUSH, HDC, HFONT, PAINTSTRUCT, SetBkColor, SetTextColor,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, COLOR_WINDOW, EndPaint, HBRUSH, HDC, HFONT, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, UDM_SETBUDDY, UDM_SETPOS32, UDM_SETRANGE32, UDS_ALIGNRIGHT, UDS_ARROWKEYS, UDS_NOTHOUSANDS,
@@ -22,8 +20,8 @@ use crate::log;
 use crate::settings::{AppSettings, Theme, limits};
 use crate::theme::{Palette, erase_background, fill, frame, set_control_theme};
 use crate::win::{
-    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, dialog_window_size, message_font,
-    scale, send, wide, window_text,
+    DIALOG_EX_STYLE, DIALOG_STYLE, DipRect, ID_CANCEL, ID_OK, OwnedFont, WindowData, ctl_color, dialog_brush,
+    dialog_window_size, message_font, scale, send, wide, window_text,
 };
 
 /// The crate defines this only under `Win32_System_SystemServices`, a feature enabled for
@@ -261,8 +259,8 @@ pub fn show(
         ),
         custom: RefCell::new(custom),
         on_custom_colors,
-        bg_brush: unsafe { CreateSolidBrush(palette.window_bg) },
-        field_brush: unsafe { CreateSolidBrush(palette.editor_bg) },
+        bg_brush: dialog_brush(palette.window_bg, "SettingsDialog background brush"),
+        field_brush: dialog_brush(palette.editor_bg, "SettingsDialog field brush"),
         layout: RefCell::new(Vec::new()),
         client: Cell::new((420, 560)),
         fonts: RefCell::new(None),
@@ -734,18 +732,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             erase_background(hwnd, HDC(wparam.0 as *mut _), p.window_bg, "SettingsDialog background");
             LRESULT(1)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
-            let hdc = HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, p.text);
-            SetBkColor(hdc, p.window_bg);
-            LRESULT(state.bg_brush.0 as isize)
-        },
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => unsafe {
-            let hdc = HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, p.editor_text);
-            SetBkColor(hdc, p.editor_bg);
-            LRESULT(state.field_brush.0 as isize)
-        },
+        // A brush that could not be created leaves the control to DefWindowProc's colors.
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => ctl_color(HDC(wparam.0 as *mut _), p.text, p.window_bg, state.bg_brush)
+            .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            ctl_color(HDC(wparam.0 as *mut _), p.editor_text, p.editor_bg, state.field_brush)
+                .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+        }
         WM_DRAWITEM => {
             let Some(dis) = (unsafe { crate::win::lparam_ref::<DRAWITEMSTRUCT>(lparam) }) else {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
