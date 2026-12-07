@@ -12,7 +12,13 @@ TCP 接続として観測する。
 cargo build
 .\tests\security\tools\run-all.ps1            # 全ペイロード（約 6 分）
 .\tests\security\tools\run-all.ps1 -Only unc-leak,nav-click
+pwsh -File .\tests\security\tools\run-all.ps1 -Only unc-leak,nav-click
 ```
+
+`-Only` にはペイロードの名前（下の表の `.md` を除いたファイル名）を並べる。pwsh のプロンプトからはカンマ区切りが配列になり、
+`pwsh -File` からは 1 つの文字列として届く（`-Only` を 2 回書くとエラーになる）ため、名前の中のカンマでも区切る。
+知らない名前が 1 つでもある（打ち間違い）か、名前が 1 つもないときは、何も流さずに知っている名前の一覧を出して
+終了コード 2 で終わる。終了コード 0 は、選んだペイロードが全部流れて全部 PASS だったときだけ（FAIL があれば 1）。
 
 ペイロードごとに新しい APPDATA/LOCALAPPDATA（`%TEMP%\mymdedit-security-out\<名前>\Roaming`・`Local`）でアプリを起動し
 （ユーザーの設定と WebView2 のプロファイルには触れない。呼び出したシェルの環境変数は起動の後に元へ戻す）、クリックしてから、netlog・リスナー・TCP 表・stderr・ダウンロードフォルダ・プロファイルを照合して
@@ -76,7 +82,7 @@ FrameNavigationStarting のハンドラーまで届いたことは、外側の�
 
 ## ツール
 
-- `tools/run-all.ps1 [-Only 名前,…]`：上の表を全部流す。
+- `tools/run-all.ps1 [-Only 名前,…]`：上の表を全部流す（`-Only` の書き方と終了コードは「まとめて流す」を参照）。
 - `tools/run-payload.ps1 <名前>`：1 つだけ起動し、PID を出す。`run-all.ps1` と同じく新しい APPDATA/LOCALAPPDATA で起動し、
   netlog・stderr・stdout を `%TEMP%\mymdedit-security-out\<名前>\`（`netlog.json`・`stderr.txt`・`stdout.txt`）に出す。
   クリックと判定はしない。

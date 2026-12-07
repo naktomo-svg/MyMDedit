@@ -2,6 +2,14 @@ param([string[]]$Only)
 # Opens every payload in tests/security in the debug build, does the clicks, and checks
 # the outcome — one PASS/FAIL line per payload, exit code 1 on any failure.
 #
+# -Only runs some payloads, named as in $cases below (= the .md file names):
+#   .\run-all.ps1 -Only unc-leak,nav-click                  # from a pwsh prompt: an array
+#   pwsh -File .\run-all.ps1 -Only unc-leak,nav-click       # -File: one string, split on ','
+# (-File passes "unc-leak,nav-click" as a single string, and -Only twice is an error, so
+# commas inside a name are split too.) An unknown name runs nothing and exits 2, listing
+# the known ones: a typo must not look like a pass. Exit 0 only when every selected
+# payload ran and passed.
+#
 # Each payload gets a fresh APPDATA/LOCALAPPDATA under %TEMP%\mymdedit-security-out, so
 # the user's settings and WebView2 profile are never touched and no state carries over.
 # Observation: WebView2 netlog (check_netlog.py), a TCP listener on 127.0.0.1:18440-18459
@@ -100,6 +108,19 @@ $cases = [ordered]@{
                                  'COPYBLANK'  = 'PreviewNewWindowBlocked: blocked new window for mymdedit-copy:ffffffffffffffff/0' }
                              stderr = @('PreviewCopyIgnored', 'PreviewNewWindowBlocked') }
 }
+# What -Only selects, checked before anything starts: an unknown name (or none at all)
+# used to skip every payload and exit 0, the same as a full pass.
+$selected = @($cases.Keys)
+if ($PSBoundParameters.ContainsKey('Only')) {
+    $names = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $unknown = @($names | Where-Object { $_ -notin $cases.Keys })
+    if ($unknown.Count -or -not $names.Count) {
+        $what = if ($unknown.Count) { "unknown payload name(s): $($unknown -join ', ')" } else { 'no payload name given' }
+        Write-Host "-Only: $what. Nothing run. Known: $($cases.Keys -join ', ')"
+        exit 2
+    }
+    $selected = @($cases.Keys | Where-Object { $_ -in $names })
+}
 # Upper bound, in seconds from launch, for a payload's links to reach the UIA tree
 # (unc-leak needs ~24 s; see Invoke-Click).
 $readyCap = 60
@@ -187,8 +208,7 @@ function Get-StderrLineCount([string]$path) {
 }
 
 $results = [ordered]@{}
-foreach ($name in $cases.Keys) {
-    if ($Only -and $name -notin $Only) { continue }
+foreach ($name in $selected) {
     $c = $cases[$name]
     $fail = [System.Collections.Generic.List[string]]::new()
     $script:invoked = [System.Collections.Generic.List[string]]::new()
@@ -337,4 +357,9 @@ foreach ($name in $cases.Keys) {
 
 Write-Host "`n=== summary"
 $results.GetEnumerator() | ForEach-Object { Write-Host ("{0,-18} {1}" -f $_.Key, $_.Value) }
+# A pass needs every selected payload to have a result: no FAIL among none is not a pass.
+if (-not $results.Count -or $results.Count -ne $selected.Count) {
+    Write-Host "FAIL: $($results.Count) of $($selected.Count) selected payloads have a result"
+    exit 1
+}
 exit ([int]($results.Values -match '^FAIL').Count -gt 0)
