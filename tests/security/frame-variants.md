@@ -63,7 +63,7 @@ src="https://fv04.mymdedit-canary.invalid/" data-fv="FV04"></iframe>
 
 *強調 <iframe src="https://fv21.mymdedit-canary.invalid/" data-fv="FV21"></iframe>*
 
-[リンクの文字 <iframe src="https://fv22.mymdedit-canary.invalid/" data-fv="FV22"></iframe>](#fv22)
+[リンクの文字 <iframe src="https://fv22.mymdedit-canary.invalid/" data-fv="FV22"></iframe>](#link-text)
 
 ## 入れ子（外来の内容、テンプレート、noscript）
 
