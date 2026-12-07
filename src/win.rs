@@ -765,6 +765,16 @@ mod tests {
             "ReleaseDC(None, hdc);".to_owned(),
             "unsafe { ReleaseDC(Some(ui.hwnd), hdc) };".to_owned(),
             "DeleteObject(HGDIOBJ(b.0));".to_owned(),
+            "ReleaseDC(None, hdc); // trailing comment".to_owned(),
+            "unsafe { ReleaseDC(None, hdc) }; // c".to_owned(),
+            "ReleaseDC(None, hdc); // a \"quoted\" note".to_owned(),
+            "Gdi::ReleaseDC(None, hdc);".to_owned(),
+            "windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc);".to_owned(),
+            "unsafe { Gdi::ReleaseDC(None, hdc) } ;".to_owned(),
+            "ReleaseDC(None, hdc) ;".to_owned(),
+            // `//` or `)` inside a string is not a comment or the call's end.
+            "DeleteObject(obj(\"a)//b\"));".to_owned(),
+            "DeleteObject(obj(\"a\\\"//b\"));".to_owned(),
         ] {
             assert!(discards_call(&caught, &RELEASES), "not caught: {caught}");
         }
@@ -779,6 +789,12 @@ mod tests {
             "crate::win::error_once(\"ReleaseDC\", \"x\", \"not released\");",
             "MyReleaseDC(None, hdc);",
             "ReleaseDCs(None, hdc);",
+            "Gdi::MyReleaseDC(None, hdc);",
+            "dc.ReleaseDC(None, hdc);",
+            "unsafe { ReleaseDC(None, hdc) } != 0 // released",
+            "if ReleaseDC(None, hdc) == 0 { // not released",
+            "ReleaseDC(None, hdc) // the block's value; then a ;",
+            "let s = \"ReleaseDC(None, hdc);\";",
         ] {
             assert!(!discards_call(checked, &RELEASES), "caught by mistake: {checked}");
         }
@@ -840,36 +856,63 @@ mod tests {
     /// Not exhaustive: it catches the typical ways of dropping the result — `let _ =` or
     /// `_ =` in front (also with the call on the next line), `.ok();` after it on the
     /// same line, or the call and nothing else as a statement on one line (`Call(…);`, also
-    /// `unsafe { Call(…) };`) — not every way Rust can discard a value. A bare call that
-    /// rustfmt splits over several lines is missed, and so is one with a method after it
-    /// (`Call(…).as_bool();`): the method may be the check (`.unwrap()`, `?`).
+    /// `unsafe { Call(…) };`, with a path in front (`Gdi::Call`), spaces before the `;` or a
+    /// `//` comment after it) — not every way Rust can discard a value. Missed: a bare call
+    /// that rustfmt splits over several lines; one with a method after it
+    /// (`Call(…).as_bool();`), as the method may be the check (`.unwrap()`, `?`); one after a
+    /// `/* */` comment or another statement on the same line; and one whose arguments hold a
+    /// raw string or a char literal of `"`, `(` or `)`, which the lexing here does not know.
     fn discards_call(stmt: &str, calls: &[&str]) -> bool {
         let dropped = stmt.starts_with("let _ =") || stmt.starts_with("_ =") || stmt.contains(").ok();");
         calls.iter().any(|c| (dropped && stmt.contains(c)) || is_bare_call(stmt, c))
     }
 
-    /// Whether `stmt` is `call(…);` or `unsafe { call(…) };` and nothing more.
+    /// Whether `stmt` is `call(…);` or `unsafe { call(…) };` and nothing more, the call
+    /// optionally with a path (`Gdi::call`), spaces allowed before `}` and `;`, and a
+    /// trailing `//` comment ignored.
     fn is_bare_call(stmt: &str, call: &str) -> bool {
-        let (inner, end) = match stmt.strip_prefix("unsafe { ") {
-            Some(inner) => (inner, " };"),
+        let (inner, end) = match stmt.strip_prefix("unsafe {") {
+            Some(inner) => (inner.trim_start(), "};"),
             None => (stmt, ";"),
         };
-        let Some(args) = inner.strip_prefix(call).and_then(|rest| rest.strip_prefix('(')) else {
+        let Some(open) = inner.find('(') else {
             return false;
         };
-        // The rest after the parenthesis that closes the call's own.
+        let name = &inner[..open];
+        let path_ok = |p: &str| p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+        let named = name == call || name.strip_suffix(call).is_some_and(|p| p.ends_with("::") && path_ok(p));
+        if !named {
+            return false;
+        }
+        // Past the parenthesis that closes the call's own (parentheses in strings do not
+        // count), up to a `//` comment outside a string.
+        let rest = &inner[open + 1..];
         let mut depth = 1;
-        for (i, ch) in args.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => depth -= 1,
+        let mut in_string = false;
+        let mut chars = rest.char_indices().peekable();
+        let mut after = None;
+        while let Some((i, ch)) = chars.next() {
+            match (in_string, ch) {
+                (true, '\\') => {
+                    chars.next();
+                }
+                (_, '"') => in_string = !in_string,
+                (false, '(') => depth += 1,
+                (false, ')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        after = Some(&rest[i + 1..]);
+                        break;
+                    }
+                }
                 _ => {}
             }
-            if depth == 0 {
-                return &args[i + 1..] == end;
-            }
         }
-        false
+        let Some(after) = after else {
+            return false;
+        };
+        let code = after.find("//").map_or(after, |c| &after[..c]);
+        code.chars().filter(|c| !c.is_whitespace()).eq(end.chars())
     }
 
     /// The trimmed line `n` of `lines`, with the next appended when it ends in `=`
