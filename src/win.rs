@@ -14,10 +14,10 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_SETFONT, WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_SETFONT, WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -217,21 +217,33 @@ pub fn window_text(hwnd: HWND) -> String {
 /// the dialog's title bar out of reach.
 pub fn centered_over(owner: HWND, w: i32, h: i32) -> (i32, i32) {
     let mut owner_rect = RECT::default();
-    unsafe {
-        crate::log::if_err(
-            "GetWindowRect",
-            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(owner, &mut owner_rect),
-        );
-    }
-    let x = owner_rect.left + (width(&owner_rect) - w) / 2;
-    let y = owner_rect.top + (height(&owner_rect) - h) / 2;
+    let owner_rect = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(owner, &mut owner_rect) }
+        .inspect_err(|e| crate::log::error("GetWindowRect", format!("{e}; the dialog is centered on the work area")))
+        .ok()
+        .map(|()| owner_rect);
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let monitor = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        crate::log::error("GetMonitorInfoW", "no work area; the dialog stays centered on its owner");
-        return (x, y);
+    let work = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        Some(info.rcWork)
+    } else {
+        crate::log::error("GetMonitorInfoW", "no work area; the dialog is not moved onto it");
+        None
+    };
+    dialog_position(owner_rect.as_ref(), work.as_ref(), w, h)
+}
+
+/// `centered_over`'s answer from what could be read: centered over the `owner`'s frame,
+/// then moved onto the `work` area. A frame that could not be read is never taken as a
+/// zeroed rectangle — centered on (0, 0), the dialog would hang off the screen's top-left
+/// with its title bar out of reach — so the work area itself is centered on instead; with
+/// neither, the dialog goes to the primary screen's top-left corner, which is on screen.
+fn dialog_position(owner: Option<&RECT>, work: Option<&RECT>, w: i32, h: i32) -> (i32, i32) {
+    let center = |r: &RECT| (r.left + (width(r) - w) / 2, r.top + (height(r) - h) / 2);
+    let Some((x, y)) = owner.or(work).map(center) else { return (0, 0) };
+    match work {
+        Some(work) => fit_in(x, y, w, h, work),
+        None => (x, y),
     }
-    fit_in(x, y, w, h, &info.rcWork)
 }
 
 /// The outer size of a [`DIALOG_STYLE`] window whose client area is `client` DIPs at
@@ -442,6 +454,21 @@ pub fn reported_once(context: &str, what: &str) -> bool {
     REPORTED.with_borrow(|reported| reported.contains(&(context.to_owned(), what.to_owned())))
 }
 
+/// `hwnd`'s client area, or `None` when it cannot be read — never the zeroed rectangle
+/// GetClientRect leaves behind on failure, which laid out or painted from would collapse
+/// everything into the corner. Callers run on every layout or paint, so the failure is
+/// recorded once (`error_once`) as `what`.
+pub fn client_rect(hwnd: HWND, what: &str) -> Option<RECT> {
+    let mut rc = RECT::default();
+    match unsafe { GetClientRect(hwnd, &mut rc) } {
+        Ok(()) => Some(rc),
+        Err(e) => {
+            error_once("GetClientRect", what, e);
+            None
+        }
+    }
+}
+
 /// A created font, or the failure logged (a null HFONT makes the control fall back to
 /// the System font, which is all that can be done about it).
 fn checked(f: HFONT, what: &str) -> OwnedFont {
@@ -639,6 +666,98 @@ pub fn hiword(v: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    /// A client area that cannot be read is `None`, not a zeroed rectangle to lay out or
+    /// paint from; the callers run on every resize step or paint, so it is recorded once.
+    #[test]
+    fn an_unreadable_client_area_is_none_and_recorded_once() {
+        let gone = windows::Win32::Foundation::HWND(0x7FFF_0000 as *mut _);
+        assert_eq!(super::client_rect(gone, "some layout"), None);
+        assert!(super::reported_once("GetClientRect", "some layout"));
+    }
+
+    /// Calls that fill in a rectangle or point leave it zeroed when they fail; dropping
+    /// their error lays out, paints or opens a menu at the screen's corner. Their result
+    /// must be checked (`win::client_rect`, `popup_origin`, `?`).
+    ///
+    /// Not exhaustive: it catches the typical ways of dropping the result — `let _ =` or
+    /// `_ =` in front (also with the call on the next line), or `.ok();` after it on the
+    /// same line — not every way Rust can discard a value.
+    #[test]
+    fn rectangle_and_point_reads_are_not_discarded() {
+        const READS: [&str; 5] = ["GetClientRect", "GetWindowRect", "ClientToScreen", "ScreenToClient", "GetCursorPos"];
+        /// Whether `stmt` (a trimmed line, joined with the next when it ends in `=`) drops
+        /// a read's result.
+        fn discards_read(stmt: &str) -> bool {
+            let dropped = stmt.starts_with("let _ =") || stmt.starts_with("_ =") || stmt.contains(").ok();");
+            dropped && READS.iter().any(|r| stmt.contains(r))
+        }
+        /// The trimmed line `n` of `lines`, with the next appended when it ends in `=`
+        /// (`let _ =` alone on its line is rustfmt's break before a long call).
+        fn statement_at(lines: &[&str], n: usize) -> String {
+            match lines.get(n + 1) {
+                Some(next) if lines[n].ends_with('=') => format!("{} {}", lines[n], next.trim()),
+                _ => lines[n].trim().to_owned(),
+            }
+        }
+        // Built from pieces so that these lines do not trip the scan below themselves.
+        let ok = [").ok", "();"].concat();
+        for caught in [
+            "let _ = GetClientRect(h, &mut rc);".to_owned(),
+            "let _ = unsafe { GetWindowRect(h, &mut rc) };".to_owned(),
+            "_ = ClientToScreen(h, &mut p);".to_owned(),
+            ["GetCursorPos(&mut p", &ok].concat(),
+            statement_at(&["let _ =", "ScreenToClient(h, &mut p);"], 0),
+        ] {
+            assert!(discards_read(&caught), "not caught: {caught}");
+        }
+        for checked in ["let Some(rc) = win::client_rect(h, \"x\") else { return };", "GetWindowRect(h, &mut rc)?;"] {
+            assert!(!discards_read(checked), "caught by mistake: {checked}");
+        }
+
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        rs_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 10, "the source tree was not found");
+        for path in files {
+            let code = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = code.lines().map(str::trim).collect();
+            for (n, line) in lines.iter().enumerate() {
+                if line.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !discards_read(&statement_at(&lines, n)),
+                    "{}:{}: a rectangle or point read's error is dropped",
+                    path.display(),
+                    n + 1
+                );
+            }
+        }
+    }
+
+    /// An owner whose frame cannot be read is not a zeroed rectangle: the dialog is centered
+    /// on the work area instead, and with nothing read it stays on screen at (0, 0).
+    #[test]
+    fn a_dialog_without_its_owners_frame_is_centered_on_the_work_area() {
+        use super::dialog_position;
+        use windows::Win32::Foundation::RECT;
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let owner = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        assert_eq!(dialog_position(Some(&owner), Some(&work), 400, 300), (300, 250));
+        assert_eq!(dialog_position(Some(&owner), None, 400, 300), (300, 250));
+        assert_eq!(dialog_position(None, Some(&work), 400, 300), (760, 370));
+        assert_eq!(dialog_position(None, None, 400, 300), (0, 0));
+    }
+
     #[test]
     fn a_dialog_is_moved_onto_the_work_area() {
         use super::fit_in;

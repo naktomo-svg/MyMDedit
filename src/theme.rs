@@ -315,7 +315,12 @@ pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF, what: &str) {
         if FillRect(hdc, rect, brush) == 0 {
             crate::win::error_once("FillRect", what, windows::core::Error::from_thread());
         }
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+        // A brush not deleted is a GDI object leaked on every paint, until the process
+        // runs out of them. Like a brush that cannot be created, it is about the process,
+        // not the place filled: recorded once under the single key ("DeleteObject", "fill").
+        if !DeleteObject(HGDIOBJ(brush.0)).as_bool() {
+            crate::win::error_once("DeleteObject", "fill", "brush not deleted (GDI object leaked)");
+        }
     }
 }
 
@@ -324,12 +329,9 @@ pub fn fill(hdc: HDC, rect: &RECT, color: COLORREF, what: &str) {
 /// (`win::error_once`) as `what`. A client area that cannot be read is left unpainted
 /// rather than filled from a zeroed rectangle.
 pub fn erase_background(hwnd: HWND, hdc: HDC, color: COLORREF, what: &str) {
-    let mut rc = RECT::default();
-    if let Err(e) = unsafe { GetClientRect(hwnd, &mut rc) } {
-        crate::win::error_once("GetClientRect", what, e);
-        return;
+    if let Some(rc) = crate::win::client_rect(hwnd, what) {
+        fill(hdc, &rc, color, what);
     }
-    fill(hdc, &rc, color, what);
 }
 
 // ---- Menu bar painting (dark mode only) -------------------------------------------
