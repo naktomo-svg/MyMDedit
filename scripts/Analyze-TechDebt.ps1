@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$ClaudeCommand = 'claude',
     [switch]$DryRun,
@@ -11,6 +11,18 @@ param(
     [switch]$SkipClippy,
     [switch]$Fresh
 )
+
+# Needs PowerShell 7 (pwsh). Windows PowerShell 5.1 is refused here, before anything
+# (clippy, a claude API call) starts, with exit 2 — also when dot-sourced, as the
+# functions below need .NET 5+ and `utf8NoBOM` anyway. That refusal is a statement, so
+# 5.1 must be able to parse this file: it starts with a UTF-8 BOM (without one, 5.1
+# reads it in the ANSI code page, the Japanese prompts break the parse, and a parse
+# error sets no exit code: `powershell -Command "& ...; exit $LASTEXITCODE"` ended in 0)
+# and holds nothing 5.1 cannot parse. Same rule as tests/security/tools/run-all.ps1.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Host "Analyze-TechDebt.ps1 needs PowerShell 7 (pwsh); this is Windows PowerShell $($PSVersionTable.PSVersion). Nothing run."
+    exit 2
+}
 
 $ErrorActionPreference = 'Stop'
 
