@@ -43,16 +43,20 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 # So that the refusals above (and in run-payload.ps1, tcpwatch.ps1) keep working: each
 # script with a non-ASCII byte has the BOM, and 5.1's parser finds no error in any of
-# them. Skipped only where there is no 5.1 to run them by mistake.
+# them. 5.1 is found at its fixed place, not on PATH (a PATH without it skipped the parse
+# check silently); the parse check is skipped, with a line saying so, only where 5.1 is
+# not installed, as nothing can then run them in 5.1 by mistake.
 $toolScripts = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter *.ps1 -File | ForEach-Object FullName)
 $ps51Broken = @(foreach ($f in $toolScripts) {
         $b = [IO.File]::ReadAllBytes($f)
         $bom = $b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF
         if (-not $bom -and @($b | Where-Object { $_ -ge 0x80 }).Count) { "$(Split-Path -Leaf $f): non-ASCII without a UTF-8 BOM" }
     })
-$ps51 = Get-Command powershell.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($ps51) {
-    $ps51Broken += @(& $ps51.Source -NoProfile -NonInteractive -Command {
+$ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) {
+    Write-Host "Windows PowerShell 5.1 not found at ${ps51}: its parse check of the tools is skipped."
+} else {
+    $ps51Broken += @(& $ps51 -NoProfile -NonInteractive -Command {
             foreach ($f in $args) {
                 $e = $null
                 [void][Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$e)
